@@ -7,41 +7,41 @@
 namespace suspend_sched {
 
 bool DbusSuspend::suspend(bool interactive) const {
-    sd_bus* bus = nullptr;
-    sd_bus_error error = SD_BUS_ERROR_NULL;
-    sd_bus_message* reply = nullptr;
+    sd_bus* system_bus = nullptr;
+    sd_bus_error dbus_error = SD_BUS_ERROR_NULL;
+    sd_bus_message* reply_message = nullptr;
 
-    int rc = sd_bus_open_system(&bus);
-    if (rc < 0) {
-        std::cerr << "Failed to connect to system D-Bus: " << std::strerror(-rc) << "\n";
+    int call_status = sd_bus_open_system(&system_bus);
+    if (call_status < 0) {
+        std::cerr << "Failed to connect to system D-Bus: " << std::strerror(-call_status) << "\n";
         return false;
     }
 
     int interactive_flag = interactive ? 1 : 0;
 
     // org.freedesktop.login1.Manager.Suspend takes a single boolean "interactive" argument
-    rc = sd_bus_call_method(
-        bus,
+    call_status = sd_bus_call_method(
+        system_bus,
         "org.freedesktop.login1",
         "/org/freedesktop/login1",
         "org.freedesktop.login1.Manager",
         "Suspend",
-        &error,
-        &reply,
+        &dbus_error,
+        &reply_message,
         "b",
         interactive_flag
     );
 
-    bool ok = (rc >= 0);
-    if (!ok) {
+    bool suspend_succeeded = (call_status >= 0);
+    if (!suspend_succeeded) {
         std::cerr << "D-Bus Suspend failed: "
-                  << (error.message ? error.message : std::strerror(-rc)) << "\n";
+                  << (dbus_error.message ? dbus_error.message : std::strerror(-call_status)) << "\n";
     }
 
-    sd_bus_error_free(&error);
-    sd_bus_message_unref(reply);
-    sd_bus_unref(bus);
-    return ok;
+    sd_bus_error_free(&dbus_error);
+    sd_bus_message_unref(reply_message);
+    sd_bus_unref(system_bus);
+    return suspend_succeeded;
 }
 
 } // namespace suspend_sched

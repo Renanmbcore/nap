@@ -12,13 +12,13 @@ public:
     static std::string format_time(std::time_t timestamp);
 
     // Parses duration strings such as "30", "+30", "+30m", "90s", or "2h" into seconds
-    static bool parse_duration_seconds(const std::string& arg, long long& seconds_out);
+    static bool parse_duration_seconds(const std::string& duration_arg, long long& seconds_out);
 
     // Parses 24-hour "HH:MM" or "HH:MM:SS" clock time into the next matching epoch timestamp (today or tomorrow)
-    static bool parse_clock_time_epoch(const std::string& arg, std::time_t now, std::time_t& target_out);
+    static bool parse_clock_time_epoch(const std::string& clock_arg, std::time_t now, std::time_t& target_out);
 
     // Parses shutdown-style time strings ("now", "+m"/"m", "hh:mm[:ss]", or unit durations) into a target epoch
-    static bool parse_shutdown_time(const std::string& arg, std::time_t now, std::time_t& target_out);
+    static bool parse_shutdown_time(const std::string& time_arg, std::time_t now, std::time_t& target_out);
 
     // Computes non-negative remaining seconds between `now` and `target_epoch`
     static long long seconds_until(std::time_t target_epoch, std::time_t now);

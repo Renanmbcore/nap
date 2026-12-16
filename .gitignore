@@ -1,0 +1,46 @@
+# Compiled object files and binaries
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.out
+*.exe
+nap
+
+# Dependency and preprocessor files
+*.d
+
+# Build directories
+build/
+out/
+cmake-build-*/
+builddir/
+
+# CMake generated files
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+!Makefile
+compile_commands.json
+
+# Meson / Ninja
+.ninja_log
+.ninja_deps
+
+# Runtime / test artifacts
+*.state
+*.tmp.*
+gmon.out
+*.gcda
+*.gcno
+*.gcov
+
+# Editor and IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store

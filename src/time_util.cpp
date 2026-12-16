@@ -7,91 +7,94 @@
 namespace suspend_sched {
 
 std::string TimeUtil::format_time(std::time_t timestamp) {
-    std::tm tm_buf{};
-    localtime_r(&timestamp, &tm_buf);
-    std::ostringstream oss;
-    oss << std::put_time(&tm_buf, "%Y-%m-%d %H:%M:%S");
-    return oss.str();
+    std::tm local_tm{};
+    localtime_r(&timestamp, &local_tm);
+    std::ostringstream formatted_stream;
+    formatted_stream << std::put_time(&local_tm, "%Y-%m-%d %H:%M:%S");
+    return formatted_stream.str();
 }
 
-bool TimeUtil::parse_duration_seconds(const std::string& arg, long long& seconds_out) {
-    std::string s = arg;
-    if (!s.empty() && s[0] == '+') {
-        s.erase(0, 1);
+bool TimeUtil::parse_duration_seconds(const std::string& duration_arg, long long& seconds_out) {
+    std::string duration_str = duration_arg;
+    if (!duration_str.empty() && duration_str[0] == '+') {
+        duration_str.erase(0, 1);
     }
-    if (s.empty()) {
+    if (duration_str.empty()) {
         return false;
     }
 
-    long long multiplier = 60;
-    char last = s.back();
-    if (last == 's' || last == 'S') {
+    constexpr long long kSecondsPerMinute = 60;
+    constexpr long long kSecondsPerHour = 3600;
+
+    long long multiplier = kSecondsPerMinute;
+    char unit_suffix = duration_str.back();
+    if (unit_suffix == 's' || unit_suffix == 'S') {
         multiplier = 1;
-        s.pop_back();
-    } else if (last == 'm' || last == 'M') {
-        multiplier = 60;
-        s.pop_back();
-    } else if (last == 'h' || last == 'H') {
-        multiplier = 3600;
-        s.pop_back();
+        duration_str.pop_back();
+    } else if (unit_suffix == 'm' || unit_suffix == 'M') {
+        multiplier = kSecondsPerMinute;
+        duration_str.pop_back();
+    } else if (unit_suffix == 'h' || unit_suffix == 'H') {
+        multiplier = kSecondsPerHour;
+        duration_str.pop_back();
     }
 
-    if (s.empty()) {
+    if (duration_str.empty()) {
         return false;
     }
-    for (char c : s) {
-        if (c < '0' || c > '9') {
+    for (char ch : duration_str) {
+        if (ch < '0' || ch > '9') {
             return false;
         }
     }
 
     try {
-        long long val = std::stoll(s);
-        if (val < 0) {
+        long long duration_value = std::stoll(duration_str);
+        if (duration_value < 0) {
             return false;
         }
-        seconds_out = val * multiplier;
+        seconds_out = duration_value * multiplier;
         return true;
     } catch (...) {
         return false;
     }
 }
 
-bool TimeUtil::parse_clock_time_epoch(const std::string& arg, std::time_t now, std::time_t& target_out) {
-    auto first_colon = arg.find(':');
+bool TimeUtil::parse_clock_time_epoch(const std::string& clock_arg, std::time_t now, std::time_t& target_out) {
+    auto first_colon = clock_arg.find(':');
     if (first_colon == std::string::npos) {
         return false;
     }
 
-    auto second_colon = arg.find(':', first_colon + 1);
+    auto second_colon = clock_arg.find(':', first_colon + 1);
     bool has_seconds = (second_colon != std::string::npos);
-    if (has_seconds && arg.find(':', second_colon + 1) != std::string::npos) {
+    if (has_seconds && clock_arg.find(':', second_colon + 1) != std::string::npos) {
         return false;
     }
 
-    std::string hh_str = arg.substr(0, first_colon);
-    std::string mm_str = has_seconds
-        ? arg.substr(first_colon + 1, second_colon - first_colon - 1)
-        : arg.substr(first_colon + 1);
-    std::string ss_str = has_seconds ? arg.substr(second_colon + 1) : "00";
+    std::string hour_str = clock_arg.substr(0, first_colon);
+    std::string minute_str = has_seconds
+        ? clock_arg.substr(first_colon + 1, second_colon - first_colon - 1)
+        : clock_arg.substr(first_colon + 1);
+    std::string second_str = has_seconds ? clock_arg.substr(second_colon + 1) : "00";
 
-    if (hh_str.empty() || hh_str.size() > 2 || mm_str.size() != 2) {
+    if (hour_str.empty() || hour_str.size() > 2 || minute_str.size() != 2) {
         return false;
     }
-    if (has_seconds && ss_str.size() != 2) {
+    if (has_seconds && second_str.size() != 2) {
         return false;
     }
 
-    auto is_all_digits = [](const std::string& s) {
-        for (char c : s) {
-            if (c < '0' || c > '9') {
+    auto is_all_digits = [](const std::string& digits) {
+        for (char ch : digits) {
+            if (ch < '0' || ch > '9') {
                 return false;
             }
         }
-        return !s.empty();
+        return !digits.empty();
     };
 
-    if (!is_all_digits(hh_str) || !is_all_digits(mm_str) || !is_all_digits(ss_str)) {
+    if (!is_all_digits(hour_str) || !is_all_digits(minute_str) || !is_all_digits(second_str)) {
         return false;
     }
 
@@ -99,9 +102,9 @@ bool TimeUtil::parse_clock_time_epoch(const std::string& arg, std::time_t now, s
     int minute = 0;
     int second = 0;
     try {
-        hour = std::stoi(hh_str);
-        minute = std::stoi(mm_str);
-        second = std::stoi(ss_str);
+        hour = std::stoi(hour_str);
+        minute = std::stoi(minute_str);
+        second = std::stoi(second_str);
     } catch (...) {
         return false;
     }
@@ -110,52 +113,52 @@ bool TimeUtil::parse_clock_time_epoch(const std::string& arg, std::time_t now, s
         return false;
     }
 
-    std::tm tm_target{};
-    localtime_r(&now, &tm_target);
-    tm_target.tm_hour = hour;
-    tm_target.tm_min = minute;
-    tm_target.tm_sec = second;
-    tm_target.tm_isdst = -1;
+    std::tm target_tm{};
+    localtime_r(&now, &target_tm);
+    target_tm.tm_hour = hour;
+    target_tm.tm_min = minute;
+    target_tm.tm_sec = second;
+    target_tm.tm_isdst = -1;
 
-    std::time_t candidate = std::mktime(&tm_target);
-    if (candidate == static_cast<std::time_t>(-1)) {
+    std::time_t candidate_time = std::mktime(&target_tm);
+    if (candidate_time == static_cast<std::time_t>(-1)) {
         return false;
     }
 
-    if (candidate <= now) {
-        tm_target.tm_mday += 1;
-        tm_target.tm_isdst = -1;
-        candidate = std::mktime(&tm_target);
-        if (candidate == static_cast<std::time_t>(-1)) {
+    if (candidate_time <= now) {
+        target_tm.tm_mday += 1;
+        target_tm.tm_isdst = -1;
+        candidate_time = std::mktime(&target_tm);
+        if (candidate_time == static_cast<std::time_t>(-1)) {
             return false;
         }
     }
 
-    target_out = candidate;
+    target_out = candidate_time;
     return true;
 }
 
-bool TimeUtil::parse_shutdown_time(const std::string& arg, std::time_t now, std::time_t& target_out) {
-    if (arg == "now") {
+bool TimeUtil::parse_shutdown_time(const std::string& time_arg, std::time_t now, std::time_t& target_out) {
+    if (time_arg == "now") {
         target_out = now;
         return true;
     }
 
-    if (arg.find(':') != std::string::npos) {
-        return parse_clock_time_epoch(arg, now, target_out);
+    if (time_arg.find(':') != std::string::npos) {
+        return parse_clock_time_epoch(time_arg, now, target_out);
     }
 
-    long long seconds = 0;
-    if (!parse_duration_seconds(arg, seconds)) {
+    long long duration_seconds = 0;
+    if (!parse_duration_seconds(time_arg, duration_seconds)) {
         return false;
     }
-    target_out = now + static_cast<std::time_t>(seconds);
+    target_out = now + static_cast<std::time_t>(duration_seconds);
     return true;
 }
 
 long long TimeUtil::seconds_until(std::time_t target_epoch, std::time_t now) {
-    long long remaining = static_cast<long long>(std::difftime(target_epoch, now));
-    return (remaining < 0) ? 0 : remaining;
+    long long remaining_seconds = static_cast<long long>(std::difftime(target_epoch, now));
+    return (remaining_seconds < 0) ? 0 : remaining_seconds;
 }
 
 } // namespace suspend_sched

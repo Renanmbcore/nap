@@ -24,9 +24,11 @@ void handle_signal(int /*signal_number*/) {
 namespace suspend_sched {
 
 Scheduler::Scheduler(std::string state_file_path,
-                     DbusSuspend dbus_suspend)
+                     DbusSuspend dbus_suspend,
+                     RtcWake rtc_wake)
     : state_file_(std::move(state_file_path)),
-      dbus_suspend_(dbus_suspend) {}
+      dbus_suspend_(dbus_suspend),
+      rtc_wake_(std::move(rtc_wake)) {}
 
 bool Scheduler::read_state(pid_t& daemon_pid, std::time_t& suspend_timestamp) const {
     std::ifstream state_stream(state_file_);
@@ -64,6 +66,7 @@ void Scheduler::cancel() const {
 
     if (!has_active_state || !is_process_alive(daemon_pid)) {
         remove_state_file();
+        rtc_wake_.disable_alarm();
         std::cout << "No scheduled suspend found.\n";
         return;
     }
@@ -83,6 +86,7 @@ void Scheduler::cancel() const {
         std::this_thread::sleep_for(kPollInterval);
     }
     remove_state_file();
+    rtc_wake_.disable_alarm();
 
     std::cout << "Scheduled suspend cancelled (was set for "
               << TimeUtil::format_time(suspend_target) << ").\n";
@@ -104,7 +108,9 @@ void Scheduler::status() const {
               << " (" << remaining_seconds << "s remaining, PID " << daemon_pid << ").\n";
 }
 
-void Scheduler::run_daemon_timer(std::time_t suspend_timestamp) const {
+void Scheduler::run_daemon_timer(std::time_t suspend_timestamp,
+                                 long long wake_delay_seconds,
+                                 std::time_t fixed_wake_timestamp) const {
     g_cancelled = 0;
 
     struct sigaction signal_action{};
@@ -132,13 +138,31 @@ void Scheduler::run_daemon_timer(std::time_t suspend_timestamp) const {
     remove_state_file();
 
     if (g_cancelled) {
+        rtc_wake_.disable_alarm();
         _exit(0);
+    }
+
+    // Arm the wake alarm right when the system is about to enter suspend
+    std::time_t now_at_suspend = std::time(nullptr);
+    std::time_t effective_wake_timestamp = 0;
+    if (wake_delay_seconds > 0) {
+        effective_wake_timestamp = now_at_suspend + static_cast<std::time_t>(wake_delay_seconds);
+    } else if (fixed_wake_timestamp > 0) {
+        effective_wake_timestamp = fixed_wake_timestamp;
+    }
+
+    if (effective_wake_timestamp > 0) {
+        if (!rtc_wake_.set_wake_alarm(effective_wake_timestamp)) {
+            _exit(1);
+        }
     }
 
     _exit(dbus_suspend_.suspend(true) ? 0 : 1);
 }
 
-void Scheduler::schedule_at(std::time_t suspend_timestamp) const {
+void Scheduler::schedule_at(std::time_t suspend_timestamp,
+                            long long wake_delay_seconds,
+                            std::time_t fixed_wake_timestamp) const {
     pid_t existing_pid = 0;
     std::time_t existing_suspend_timestamp = 0;
     if (read_state(existing_pid, existing_suspend_timestamp) && is_process_alive(existing_pid)) {
@@ -170,8 +194,22 @@ void Scheduler::schedule_at(std::time_t suspend_timestamp) const {
             return;
         }
 
-        std::cout << "System suspend scheduled for " << TimeUtil::format_time(suspend_timestamp)
-                  << " (in " << delay_seconds << "s). Use '-c' to cancel.\n";
+        if (wake_delay_seconds > 0) {
+            std::time_t estimated_wake = suspend_timestamp + static_cast<std::time_t>(wake_delay_seconds);
+            std::cout << "The System will sleep in " << delay_seconds << "s ("
+                      << TimeUtil::format_time(suspend_timestamp)
+                      << ") and will be awaken in " << wake_delay_seconds << "s ("
+                      << TimeUtil::format_time(estimated_wake) << "). Use '-c' to cancel.\n";
+        } else if (fixed_wake_timestamp > 0) {
+            long long wake_in_seconds = TimeUtil::seconds_until(fixed_wake_timestamp, current_time);
+            std::cout << "The System will sleep in " << delay_seconds << "s ("
+                      << TimeUtil::format_time(suspend_timestamp)
+                      << ") and will be awaken in " << wake_in_seconds << "s ("
+                      << TimeUtil::format_time(fixed_wake_timestamp) << "). Use '-c' to cancel.\n";
+        } else {
+            std::cout << "System suspend scheduled for " << TimeUtil::format_time(suspend_timestamp)
+                      << " (in " << delay_seconds << "s). Use '-c' to cancel.\n";
+        }
         return;
     }
 
@@ -188,14 +226,14 @@ void Scheduler::schedule_at(std::time_t suspend_timestamp) const {
         }
     }
 
-    run_daemon_timer(suspend_timestamp);
+    run_daemon_timer(suspend_timestamp, wake_delay_seconds, fixed_wake_timestamp);
 }
 
 void Scheduler::help() {
     std::cout << "Usage:\n"
-              << "  nap <time>                   Schedule suspend (now, +m/m, hh:mm[:ss], s/m/h)\n"
-              << "  nap -c                       Cancel a scheduled suspend\n"
-              << "  nap -s                       Show current scheduled suspend status\n";
+              << "  nap <time> [--wake <waketime>]   Schedule suspend (now, +m/m, hh:mm[:ss], s/m/h)\n"
+              << "  nap -c                           Cancel a scheduled suspend\n"
+              << "  nap -s                           Show current scheduled suspend status\n";
 }
 
 } // namespace suspend_sched

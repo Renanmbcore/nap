@@ -12,7 +12,9 @@ BUILDDIR := build
 SRCS     := $(SRCDIR)/main.cpp \
             $(SRCDIR)/time_util.cpp \
             $(SRCDIR)/dbus_suspend.cpp \
-            $(SRCDIR)/suspend_sched.cpp
+            $(SRCDIR)/rtc_wake.cpp \
+            $(SRCDIR)/suspend_sched.cpp \
+            $(SRCDIR)/timezone_manager.cpp
 
 OBJS     := $(patsubst $(SRCDIR)/%.cpp,$(BUILDDIR)/%.o,$(SRCS))
 DEPS     := $(OBJS:.o=.d)

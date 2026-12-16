@@ -1,66 +1,133 @@
-#include "time_util.hh" // TimeUtil class declaration
+#include "time_util.hh"        // TimeUtil class declaration
+#include "timezone_manager.hh" // TimezoneManager for local timezone conversion
 
-#include <iomanip>    // std::put_time for formatting local date and time fields
-#include <sstream>    // std::ostringstream for building formatted timestamp strings
-#include <string>     // std::stoi and std::stoll for parsing numeric tokens
+#include <cmath>    // std::difftime
+#include <cstddef>  // std::size_t
+#include <ctime>    // std::tm
+#include <iomanip>  // std::put_time
+#include <sstream>  // std::ostringstream
+#include <string>   // std::stoi, std::stoll
 
 namespace suspend_sched {
 
-std::string TimeUtil::format_time(std::time_t timestamp) {
-    std::tm local_tm{};
-    localtime_r(&timestamp, &local_tm);
-    std::ostringstream formatted_stream;
-    formatted_stream << std::put_time(&local_tm, "%Y-%m-%d %H:%M:%S");
-    return formatted_stream.str();
-}
+namespace {
 
-bool TimeUtil::parse_duration_seconds(const std::string& duration_arg, long long& seconds_out) {
-    std::string duration_str = duration_arg;
-    if (!duration_str.empty() && duration_str[0] == '+') {
-        duration_str.erase(0, 1);
-    }
-    if (duration_str.empty()) {
+constexpr long long kSecondsPerMinute = 60;
+constexpr long long kSecondsPerHour = 3600;
+
+bool parse_single_duration_token(const std::string& token, long long& seconds_out) {
+    if (token.empty()) {
         return false;
     }
-
-    constexpr long long kSecondsPerMinute = 60;
-    constexpr long long kSecondsPerHour = 3600;
 
     long long multiplier = kSecondsPerMinute;
-    char unit_suffix = duration_str.back();
-    if (unit_suffix == 's' || unit_suffix == 'S') {
+    std::string digits = token;
+    char suffix = digits.back();
+    if (suffix == 's' || suffix == 'S') {
         multiplier = 1;
-        duration_str.pop_back();
-    } else if (unit_suffix == 'm' || unit_suffix == 'M') {
+        digits.pop_back();
+    } else if (suffix == 'm' || suffix == 'M') {
         multiplier = kSecondsPerMinute;
-        duration_str.pop_back();
-    } else if (unit_suffix == 'h' || unit_suffix == 'H') {
+        digits.pop_back();
+    } else if (suffix == 'h' || suffix == 'H') {
         multiplier = kSecondsPerHour;
-        duration_str.pop_back();
+        digits.pop_back();
     }
 
-    if (duration_str.empty()) {
+    if (digits.empty()) {
         return false;
     }
-    for (char ch : duration_str) {
+    for (char ch : digits) {
         if (ch < '0' || ch > '9') {
             return false;
         }
     }
 
     try {
-        long long duration_value = std::stoll(duration_str);
-        if (duration_value < 0) {
+        long long value = std::stoll(digits);
+        if (value < 0) {
             return false;
         }
-        seconds_out = duration_value * multiplier;
+        seconds_out = value * multiplier;
         return true;
     } catch (...) {
         return false;
     }
 }
 
-bool TimeUtil::parse_clock_time_epoch(const std::string& clock_arg, std::time_t now, std::time_t& target_out) {
+} // namespace
+
+std::string TimeUtil::format_time(std::time_t timestamp) {
+    TimezoneManager tz_manager;
+    std::tm local_tm{};
+    if (!tz_manager.to_user_local_tm(timestamp, local_tm)) {
+        return {};
+    }
+    std::ostringstream formatted_stream;
+    formatted_stream << std::put_time(&local_tm, "%Y-%m-%d %H:%M:%S");
+    return formatted_stream.str();
+}
+
+bool TimeUtil::parse_duration_seconds(const std::string& duration_arg, long long& seconds_out) {
+    std::string s = duration_arg;
+    if (!s.empty() && s[0] == '+') {
+        s.erase(0, 1);
+    }
+    if (s.empty()) {
+        return false;
+    }
+
+    // Support combined unit segments such as "1h30m" or "2m15s" as well as single tokens like "30s" or "30"
+    bool has_unit = false;
+    for (char ch : s) {
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+            has_unit = true;
+            break;
+        }
+    }
+
+    if (!has_unit) {
+        return parse_single_duration_token(s, seconds_out);
+    }
+
+    long long total_seconds = 0;
+    std::size_t pos = 0;
+    while (pos < s.size()) {
+        std::size_t num_start = pos;
+        while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+            ++pos;
+        }
+        if (num_start == pos || pos >= s.size()) {
+            return false;
+        }
+        char unit = s[pos];
+        if (unit != 's' && unit != 'S' &&
+            unit != 'm' && unit != 'M' &&
+            unit != 'h' && unit != 'H') {
+            return false;
+        }
+        ++pos;
+
+        long long part_seconds = 0;
+        if (!parse_single_duration_token(s.substr(num_start, pos - num_start), part_seconds)) {
+            return false;
+        }
+        total_seconds += part_seconds;
+    }
+
+    seconds_out = total_seconds;
+    return true;
+}
+
+bool TimeUtil::is_relative_duration(const std::string& time_arg) {
+    if (time_arg.empty() || time_arg == "now" || time_arg.find(':') != std::string::npos) {
+        return false;
+    }
+    long long dummy = 0;
+    return parse_duration_seconds(time_arg, dummy);
+}
+
+bool TimeUtil::parse_clock_time_epoch(const std::string& clock_arg, std::time_t reference, std::time_t& target_out) {
     auto first_colon = clock_arg.find(':');
     if (first_colon == std::string::npos) {
         return false;
@@ -113,23 +180,23 @@ bool TimeUtil::parse_clock_time_epoch(const std::string& clock_arg, std::time_t 
         return false;
     }
 
+    TimezoneManager tz_manager;
     std::tm target_tm{};
-    localtime_r(&now, &target_tm);
+    if (!tz_manager.to_user_local_tm(reference, target_tm)) {
+        return false;
+    }
     target_tm.tm_hour = hour;
     target_tm.tm_min = minute;
     target_tm.tm_sec = second;
-    target_tm.tm_isdst = -1;
 
-    std::time_t candidate_time = std::mktime(&target_tm);
-    if (candidate_time == static_cast<std::time_t>(-1)) {
+    std::time_t candidate_time = 0;
+    if (!tz_manager.resolve_user_local_time(target_tm, candidate_time)) {
         return false;
     }
 
-    if (candidate_time <= now) {
+    if (candidate_time <= reference) {
         target_tm.tm_mday += 1;
-        target_tm.tm_isdst = -1;
-        candidate_time = std::mktime(&target_tm);
-        if (candidate_time == static_cast<std::time_t>(-1)) {
+        if (!tz_manager.resolve_user_local_time(target_tm, candidate_time)) {
             return false;
         }
     }
@@ -138,21 +205,21 @@ bool TimeUtil::parse_clock_time_epoch(const std::string& clock_arg, std::time_t 
     return true;
 }
 
-bool TimeUtil::parse_shutdown_time(const std::string& time_arg, std::time_t now, std::time_t& target_out) {
+bool TimeUtil::parse_shutdown_time(const std::string& time_arg, std::time_t reference, std::time_t& target_out) {
     if (time_arg == "now") {
-        target_out = now;
+        target_out = reference;
         return true;
     }
 
     if (time_arg.find(':') != std::string::npos) {
-        return parse_clock_time_epoch(time_arg, now, target_out);
+        return parse_clock_time_epoch(time_arg, reference, target_out);
     }
 
     long long duration_seconds = 0;
     if (!parse_duration_seconds(time_arg, duration_seconds)) {
         return false;
     }
-    target_out = now + static_cast<std::time_t>(duration_seconds);
+    target_out = reference + static_cast<std::time_t>(duration_seconds);
     return true;
 }
 

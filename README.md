@@ -28,6 +28,12 @@ nap 2h
 # Suspend at a specific 24-hour local time
 nap 23:30
 
+# Suspend in 1 minute and wake 30 seconds after the PC enters sleep
+nap +1m --wake +30s
+
+# Suspend immediately and wake at 07:00
+nap now --wake 07:00
+
 # Check remaining time and active daemon PID
 nap -s
 

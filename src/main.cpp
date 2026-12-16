@@ -14,18 +14,18 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    std::string param = argv[1];
+    std::string command_arg = argv[1];
     Scheduler scheduler;
 
-    if (param == "-c" || param == "--cancel") {
+    if (command_arg == "-c" || command_arg == "--cancel") {
         scheduler.cancel();
         return 0;
     }
-    if (param == "-s" || param == "--status") {
+    if (command_arg == "-s" || command_arg == "--status") {
         scheduler.status();
         return 0;
     }
-    if (param == "-h" || param == "--help") {
+    if (command_arg == "-h" || command_arg == "--help") {
         Scheduler::help();
         return 0;
     }
@@ -36,14 +36,14 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    std::time_t now = std::time(nullptr);
-    std::time_t suspend_epoch = 0;
-    if (!TimeUtil::parse_shutdown_time(param, now, suspend_epoch)) {
+    std::time_t current_time = std::time(nullptr);
+    std::time_t suspend_timestamp = 0;
+    if (!TimeUtil::parse_shutdown_time(command_arg, current_time, suspend_timestamp)) {
         std::cerr << "Invalid time format!\n"
                   << "Use: now, +m/m, hh:mm[:ss], s/m/h\n";
         return 1;
     }
 
-    scheduler.schedule_at(suspend_epoch);
+    scheduler.schedule_at(suspend_timestamp);
     return 0;
 }

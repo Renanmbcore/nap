@@ -1,47 +1,37 @@
-#include "dbus_suspend.hh" // DbusSuspend class declaration
+#include "dbus_suspend.hh"
 
-#include <cstring>          // std::strerror for formatting negative errno values from sd-bus
-#include <iostream>         // std::cerr for D-Bus connection and invocation errors
-#include <systemd/sd-bus.h> // sd-bus C API for system bus and org.freedesktop.login1 calls
+#include "logger.hh"
 
-namespace suspend_sched {
+#include <cstdlib>
+#include <sys/wait.h>
 
-bool DbusSuspend::suspend(bool interactive) const {
-    sd_bus* system_bus = nullptr;
-    sd_bus_error dbus_error = SD_BUS_ERROR_NULL;
-    sd_bus_message* reply_message = nullptr;
+namespace nap {
 
-    int call_status = sd_bus_open_system(&system_bus);
-    if (call_status < 0) {
-        std::cerr << "Failed to connect to system D-Bus: " << std::strerror(-call_status) << "\n";
-        return false;
+bool DbusSuspend::suspend(std::string& error_out) {
+    error_out.clear();
+
+    const char* cmd =
+        "gdbus call --system --dest org.freedesktop.login1 "
+        "--object-path /org/freedesktop/login1 "
+        "--method org.freedesktop.login1.Manager.Suspend true >/dev/null 2>&1";
+
+    Log::verbose("Attempting suspend via logind D-Bus (gdbus)...");
+    int status = std::system(cmd);
+    if (status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        Log::verbose("Suspend via logind D-Bus succeeded.");
+        return true;
+    }
+    Log::verbose("logind D-Bus call failed; falling back to systemctl suspend...");
+
+    status = std::system("systemctl suspend >/dev/null 2>&1");
+    if (status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        Log::verbose("Suspend via systemctl succeeded.");
+        return true;
     }
 
-    int interactive_flag = interactive ? 1 : 0;
-
-    // org.freedesktop.login1.Manager.Suspend takes a single boolean "interactive" argument
-    call_status = sd_bus_call_method(
-        system_bus,
-        "org.freedesktop.login1",
-        "/org/freedesktop/login1",
-        "org.freedesktop.login1.Manager",
-        "Suspend",
-        &dbus_error,
-        &reply_message,
-        "b",
-        interactive_flag
-    );
-
-    bool suspend_succeeded = (call_status >= 0);
-    if (!suspend_succeeded) {
-        std::cerr << "D-Bus Suspend failed: "
-                  << (dbus_error.message ? dbus_error.message : std::strerror(-call_status)) << "\n";
-    }
-
-    sd_bus_error_free(&dbus_error);
-    sd_bus_message_unref(reply_message);
-    sd_bus_unref(system_bus);
-    return suspend_succeeded;
+    Log::verbose("systemctl suspend also failed.");
+    error_out = "failed to suspend system via logind D-Bus or systemctl.";
+    return false;
 }
 
-} // namespace suspend_sched
+} // namespace nap

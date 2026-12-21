@@ -1,5 +1,5 @@
 CXX      := g++
-CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Isrc
+CXXFLAGS := -std=c++23 -O2 -Wall -Wextra -Isrc
 LDFLAGS  := -lsystemd
 
 PREFIX   := /usr/local
@@ -10,6 +10,8 @@ SRCDIR   := src
 BUILDDIR := build
 
 SRCS     := $(SRCDIR)/main.cpp \
+			$(SRCDIR)/help.cpp \
+			$(SRCDIR)/logger.cpp \
             $(SRCDIR)/time_util.cpp \
             $(SRCDIR)/dbus_suspend.cpp \
             $(SRCDIR)/rtc_wake.cpp \
@@ -42,5 +44,5 @@ uninstall:
 	@echo "Uninstalled $(TARGET) from $(DESTDIR)$(BINDIR)/$(TARGET)"
 
 clean:
-	@rm -rf $(BUILDDIR) $(TARGET)
+	@rm -rf $(BUILDDIR)
 	@echo "Cleaned build artifacts"

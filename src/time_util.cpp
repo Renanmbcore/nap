@@ -1,50 +1,54 @@
-#include "time_util.hh"        // TimeUtil class declaration
-#include "timezone_manager.hh" // TimezoneManager for local timezone conversion
+#include "time_util.hh"
 
-#include <cmath>    // std::difftime
-#include <cstddef>  // std::size_t
-#include <ctime>    // std::tm
-#include <iomanip>  // std::put_time
-#include <sstream>  // std::ostringstream
-#include <string>   // std::stoi, std::stoll
+#include <cctype>
+#include <cstdio>
+#include <cstddef>
+#include <string>
 
-namespace suspend_sched {
+namespace nap {
 
 namespace {
 
 constexpr long long kSecondsPerMinute = 60;
 constexpr long long kSecondsPerHour = 3600;
 
+bool is_all_digits(const std::string& s) {
+    if (s.empty()) {
+        return false;
+    }
+    for (unsigned char ch : s) {
+        if (std::isdigit(ch) == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool parse_single_duration_token(const std::string& token, long long& seconds_out) {
     if (token.empty()) {
         return false;
     }
 
-    long long multiplier = kSecondsPerMinute;
+    long long multiplier = 1; // Default to seconds when no unit letter is provided
     std::string digits = token;
-    char suffix = digits.back();
-    if (suffix == 's' || suffix == 'S') {
+    const char suffix = static_cast<char>(std::tolower(static_cast<unsigned char>(digits.back())));
+    if (suffix == 's') {
         multiplier = 1;
         digits.pop_back();
-    } else if (suffix == 'm' || suffix == 'M') {
+    } else if (suffix == 'm') {
         multiplier = kSecondsPerMinute;
         digits.pop_back();
-    } else if (suffix == 'h' || suffix == 'H') {
+    } else if (suffix == 'h') {
         multiplier = kSecondsPerHour;
         digits.pop_back();
     }
 
-    if (digits.empty()) {
+    if (!is_all_digits(digits)) {
         return false;
-    }
-    for (char ch : digits) {
-        if (ch < '0' || ch > '9') {
-            return false;
-        }
     }
 
     try {
-        long long value = std::stoll(digits);
+        const long long value = std::stoll(digits);
         if (value < 0) {
             return false;
         }
@@ -57,30 +61,16 @@ bool parse_single_duration_token(const std::string& token, long long& seconds_ou
 
 } // namespace
 
-std::string TimeUtil::format_time(std::time_t timestamp) {
-    TimezoneManager tz_manager;
-    std::tm local_tm{};
-    if (!tz_manager.to_user_local_tm(timestamp, local_tm)) {
-        return {};
-    }
-    std::ostringstream formatted_stream;
-    formatted_stream << std::put_time(&local_tm, "%Y-%m-%d %H:%M:%S");
-    return formatted_stream.str();
-}
-
 bool TimeUtil::parse_duration_seconds(const std::string& duration_arg, long long& seconds_out) {
-    std::string s = duration_arg;
-    if (!s.empty() && s[0] == '+') {
-        s.erase(0, 1);
-    }
-    if (s.empty()) {
+    if (duration_arg.size() < 2 || duration_arg[0] != '+') {
         return false;
     }
 
-    // Support combined unit segments such as "1h30m" or "2m15s" as well as single tokens like "30s" or "30"
+    const std::string s = duration_arg.substr(1);
+
     bool has_unit = false;
-    for (char ch : s) {
-        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+    for (unsigned char ch : s) {
+        if (std::isalpha(ch) != 0) {
             has_unit = true;
             break;
         }
@@ -93,17 +83,15 @@ bool TimeUtil::parse_duration_seconds(const std::string& duration_arg, long long
     long long total_seconds = 0;
     std::size_t pos = 0;
     while (pos < s.size()) {
-        std::size_t num_start = pos;
-        while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+        const std::size_t num_start = pos;
+        while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos])) != 0) {
             ++pos;
         }
         if (num_start == pos || pos >= s.size()) {
             return false;
         }
-        char unit = s[pos];
-        if (unit != 's' && unit != 'S' &&
-            unit != 'm' && unit != 'M' &&
-            unit != 'h' && unit != 'H') {
+        const char unit = static_cast<char>(std::tolower(static_cast<unsigned char>(s[pos])));
+        if (unit != 's' && unit != 'm' && unit != 'h') {
             return false;
         }
         ++pos;
@@ -120,112 +108,139 @@ bool TimeUtil::parse_duration_seconds(const std::string& duration_arg, long long
 }
 
 bool TimeUtil::is_relative_duration(const std::string& time_arg) {
-    if (time_arg.empty() || time_arg == "now" || time_arg.find(':') != std::string::npos) {
+    if (time_arg.size() < 2 || time_arg[0] != '+' ||
+        time_arg == "now" || time_arg.find(':') != std::string::npos) {
         return false;
     }
     long long dummy = 0;
     return parse_duration_seconds(time_arg, dummy);
 }
 
-bool TimeUtil::parse_clock_time_epoch(const std::string& clock_arg, std::time_t reference, std::time_t& target_out) {
-    auto first_colon = clock_arg.find(':');
+bool TimeUtil::parse_clock_time(const std::string& time_arg, ParsedClockTime& out) {
+    const std::size_t first_colon = time_arg.find(':');
     if (first_colon == std::string::npos) {
         return false;
     }
 
-    auto second_colon = clock_arg.find(':', first_colon + 1);
-    bool has_seconds = (second_colon != std::string::npos);
-    if (has_seconds && clock_arg.find(':', second_colon + 1) != std::string::npos) {
-        return false;
-    }
+    const std::size_t second_colon = time_arg.find(':', first_colon + 1);
+    const std::string hour_str = time_arg.substr(0, first_colon);
+    std::string min_str;
+    std::string sec_str = "0";
 
-    std::string hour_str = clock_arg.substr(0, first_colon);
-    std::string minute_str = has_seconds
-        ? clock_arg.substr(first_colon + 1, second_colon - first_colon - 1)
-        : clock_arg.substr(first_colon + 1);
-    std::string second_str = has_seconds ? clock_arg.substr(second_colon + 1) : "00";
-
-    if (hour_str.empty() || hour_str.size() > 2 || minute_str.size() != 2) {
-        return false;
-    }
-    if (has_seconds && second_str.size() != 2) {
-        return false;
-    }
-
-    auto is_all_digits = [](const std::string& digits) {
-        for (char ch : digits) {
-            if (ch < '0' || ch > '9') {
-                return false;
-            }
+    if (second_colon == std::string::npos) {
+        min_str = time_arg.substr(first_colon + 1);
+    } else {
+        if (time_arg.find(':', second_colon + 1) != std::string::npos) {
+            return false;
         }
-        return !digits.empty();
-    };
+        min_str = time_arg.substr(first_colon + 1, second_colon - first_colon - 1);
+        sec_str = time_arg.substr(second_colon + 1);
+    }
 
-    if (!is_all_digits(hour_str) || !is_all_digits(minute_str) || !is_all_digits(second_str)) {
+    if (!is_all_digits(hour_str) || !is_all_digits(min_str) || !is_all_digits(sec_str)) {
         return false;
     }
 
-    int hour = 0;
-    int minute = 0;
-    int second = 0;
     try {
-        hour = std::stoi(hour_str);
-        minute = std::stoi(minute_str);
-        second = std::stoi(second_str);
+        const int hour = std::stoi(hour_str);
+        const int minute = std::stoi(min_str);
+        const int second = std::stoi(sec_str);
+        if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
+            return false;
+        }
+        out.hour = hour;
+        out.minute = minute;
+        out.second = second;
+        return true;
     } catch (...) {
         return false;
     }
-
-    if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
-        return false;
-    }
-
-    TimezoneManager tz_manager;
-    std::tm target_tm{};
-    if (!tz_manager.to_user_local_tm(reference, target_tm)) {
-        return false;
-    }
-    target_tm.tm_hour = hour;
-    target_tm.tm_min = minute;
-    target_tm.tm_sec = second;
-
-    std::time_t candidate_time = 0;
-    if (!tz_manager.resolve_user_local_time(target_tm, candidate_time)) {
-        return false;
-    }
-
-    if (candidate_time <= reference) {
-        target_tm.tm_mday += 1;
-        if (!tz_manager.resolve_user_local_time(target_tm, candidate_time)) {
-            return false;
-        }
-    }
-
-    target_out = candidate_time;
-    return true;
 }
 
-bool TimeUtil::parse_shutdown_time(const std::string& time_arg, std::time_t reference, std::time_t& target_out) {
-    if (time_arg == "now") {
-        target_out = reference;
+bool TimeUtil::parse_clock_time_epoch(const std::string& time_arg,
+                                      std::time_t reference_time,
+                                      std::time_t& out_epoch) {
+    const TimezoneManager tz_manager;
+    return parse_clock_time_epoch(time_arg, reference_time, out_epoch, tz_manager);
+}
+
+bool TimeUtil::parse_clock_time_epoch(const std::string& time_arg,
+                                      std::time_t reference_time,
+                                      std::time_t& out_epoch,
+                                      const TimezoneManager& tz_manager) {
+    ParsedClockTime parsed{};
+    if (!parse_clock_time(time_arg, parsed)) {
+        return false;
+    }
+    return tz_manager.resolve_next_clock_time(
+        parsed.hour, parsed.minute, parsed.second, reference_time, out_epoch);
+}
+
+bool TimeUtil::resolve_next_wake_time(const std::string& wake_spec,
+                                      std::time_t sleep_trigger,
+                                      std::time_t& wake_out) {
+    const TimezoneManager tz_manager;
+    return resolve_next_wake_time(wake_spec, sleep_trigger, wake_out, tz_manager);
+}
+
+bool TimeUtil::resolve_next_wake_time(const std::string& wake_spec,
+                                      std::time_t sleep_trigger,
+                                      std::time_t& wake_out,
+                                      const TimezoneManager& tz_manager) {
+    if (is_relative_duration(wake_spec)) {
+        long long offset_seconds = 0;
+        if (!parse_duration_seconds(wake_spec, offset_seconds) ||
+            offset_seconds < kMinWakeGapSeconds) {
+            return false;
+        }
+        wake_out = sleep_trigger + static_cast<std::time_t>(offset_seconds);
         return true;
     }
 
-    if (time_arg.find(':') != std::string::npos) {
-        return parse_clock_time_epoch(time_arg, reference, target_out);
-    }
-
-    long long duration_seconds = 0;
-    if (!parse_duration_seconds(time_arg, duration_seconds)) {
+    ParsedClockTime parsed{};
+    if (!parse_clock_time(wake_spec, parsed)) {
         return false;
     }
-    target_out = reference + static_cast<std::time_t>(duration_seconds);
-    return true;
+    if (!tz_manager.resolve_next_clock_time(
+            parsed.hour, parsed.minute, parsed.second, sleep_trigger, wake_out)) {
+        return false;
+    }
+
+    return (wake_out - sleep_trigger) >= static_cast<std::time_t>(kMinWakeGapSeconds);
 }
 
-long long TimeUtil::seconds_until(std::time_t target_epoch, std::time_t now) {
-    long long remaining_seconds = static_cast<long long>(std::difftime(target_epoch, now));
-    return (remaining_seconds < 0) ? 0 : remaining_seconds;
+int TimeUtil::extract_sleep_offset_seconds(const std::string& line) {
+    const std::string marker = "sleep ";
+    const std::size_t pos = line.find(marker);
+    if (pos == std::string::npos) {
+        return 0;
+    }
+    const std::size_t start = pos + marker.size();
+    std::size_t end = start;
+    while (end < line.size() && std::isdigit(static_cast<unsigned char>(line[end])) != 0) {
+        ++end;
+    }
+    if (end == start) {
+        return 0;
+    }
+    try {
+        const int sec = std::stoi(line.substr(start, end - start));
+        return sec > 0 ? sec : 0;
+    } catch (...) {
+        return 0;
+    }
 }
 
-} // namespace suspend_sched
+std::string TimeUtil::format_hhmm(int hour, int minute) {
+    char buf[8];
+    std::snprintf(buf, sizeof(buf), "%02d:%02d", hour, minute);
+    return std::string(buf);
+}
+
+std::string TimeUtil::format_hms(int hour, int minute, int second) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d", hour, minute, second);
+    return std::string(buf);
+}
+
+} // namespace nap

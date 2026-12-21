@@ -1,14 +1,12 @@
-#ifndef DBUS_SUSPEND_HH
-#define DBUS_SUSPEND_HH
+#pragma once
 
-namespace suspend_sched {
+#include <string>
+
+namespace nap {
 
 class DbusSuspend {
 public:
-    // Invokes org.freedesktop.login1.Manager.Suspend over the system D-Bus
-    bool suspend(bool interactive = true) const;
+    static bool suspend(std::string& error_out);
 };
 
-} // namespace suspend_sched
-
-#endif // DBUS_SUSPEND_HH
+} // namespace nap

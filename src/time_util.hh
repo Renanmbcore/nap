@@ -1,32 +1,45 @@
-#ifndef TIME_UTIL_HH
-#define TIME_UTIL_HH
+#pragma once
 
-#include <ctime>  // std::time_t for timestamps and target epochs
-#include <string> // std::string for formatted timestamps and time inputs
+#include "timezone_manager.hh"
 
-namespace suspend_sched {
+#include <ctime>
+#include <string>
+
+namespace nap {
+
+struct ParsedClockTime {
+    int hour = 0;
+    int minute = 0;
+    int second = 0;
+};
 
 class TimeUtil {
 public:
-    // Formats a local timestamp as "YYYY-MM-DD HH:MM:SS"
-    static std::string format_time(std::time_t timestamp);
+    static constexpr long long kMinWakeGapSeconds = 60;
 
-    // Parses duration strings such as "30", "+30", "+30m", "90s", "2h", or "+1h30m10s" into seconds
+    static bool is_relative_duration(const std::string& time_arg);
     static bool parse_duration_seconds(const std::string& duration_arg, long long& seconds_out);
 
-    // Returns true if `time_arg` is a relative duration (e.g. "+30s", "5m", "+1h30m", "30")
-    static bool is_relative_duration(const std::string& time_arg);
+    static bool parse_clock_time(const std::string& time_arg, ParsedClockTime& out);
+    static bool parse_clock_time_epoch(const std::string& time_arg,
+                                       std::time_t reference_time,
+                                       std::time_t& out_epoch);
+    static bool parse_clock_time_epoch(const std::string& time_arg,
+                                       std::time_t reference_time,
+                                       std::time_t& out_epoch,
+                                       const TimezoneManager& tz_manager);
 
-    // Parses 24-hour "HH:MM" or "HH:MM:SS" clock time into the next matching epoch timestamp at or after `reference`
-    static bool parse_clock_time_epoch(const std::string& clock_arg, std::time_t reference, std::time_t& target_out);
+    static bool resolve_next_wake_time(const std::string& wake_spec,
+                                       std::time_t sleep_trigger,
+                                       std::time_t& wake_out);
+    static bool resolve_next_wake_time(const std::string& wake_spec,
+                                       std::time_t sleep_trigger,
+                                       std::time_t& wake_out,
+                                       const TimezoneManager& tz_manager);
 
-    // Parses shutdown-style time strings ("now", "+m"/"m", "hh:mm[:ss]", or unit durations) into a target epoch
-    static bool parse_shutdown_time(const std::string& time_arg, std::time_t reference, std::time_t& target_out);
-
-    // Computes non-negative remaining seconds between `now` and `target_epoch`
-    static long long seconds_until(std::time_t target_epoch, std::time_t now);
+    static int extract_sleep_offset_seconds(const std::string& line);
+    static std::string format_hhmm(int hour, int minute);
+    static std::string format_hms(int hour, int minute, int second);
 };
 
-} // namespace suspend_sched
-
-#endif // TIME_UTIL_HH
+} // namespace nap

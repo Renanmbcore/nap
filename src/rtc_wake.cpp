@@ -1,97 +1,77 @@
-#include "rtc_wake.hh"         // RtcWake class declaration
-#include "timezone_manager.hh" // TimezoneManager for RTC clock mode & tm conversion
+#include "rtc_wake.hh"
 
-#include <cerrno>       // errno and EINVAL / ENOTTY
-#include <cstring>      // std::strerror
-#include <ctime>        // std::tm
-#include <fcntl.h>      // open(), O_RDWR
-#include <iostream>     // std::cerr
-#include <linux/rtc.h>  // struct rtc_wkalrm, struct rtc_time, RTC_WKALM_SET, RTC_ALM_SET, RTC_AIE_ON, RTC_AIE_OFF
-#include <sys/ioctl.h>  // ioctl()
-#include <unistd.h>     // close()
+#include "logger.hh"
 
-namespace suspend_sched {
+#include <ctime>
+#include <fstream>
+#include <string>
 
-RtcWake::RtcWake(std::string rtc_device_path)
-    : rtc_device_path_(std::move(rtc_device_path)) {}
+namespace nap {
 
-bool RtcWake::set_wake_alarm(std::time_t wake_timestamp) const {
-    if (wake_timestamp <= 0) {
-        std::cerr << "Invalid wake timestamp: " << wake_timestamp << "\n";
+namespace {
+
+constexpr const char* kWakeAlarmPath = "/sys/class/rtc/rtc0/wakealarm";
+
+bool write_sysfs(const char* value, std::string& error_out) {
+    Log::verbose(std::string("Writing '") + value + "' to " + kWakeAlarmPath);
+    std::ofstream out(kWakeAlarmPath);
+    if (!out.is_open()) {
+        error_out = "failed to open /sys/class/rtc/rtc0/wakealarm (check permissions).";
+        Log::verbose("Failed to open sysfs wakealarm path.");
         return false;
     }
-
-    TimezoneManager tz_manager;
-    RtcClockMode rtc_mode = tz_manager.detect_rtc_clock_mode(RtcClockMode::Local);
-
-    std::tm rtc_tm{};
-    if (!tz_manager.to_rtc_tm(wake_timestamp, rtc_mode, rtc_tm)) {
-        std::cerr << "Failed to convert wake timestamp to RTC tm\n";
+    out << value << '\n';
+    out.flush();
+    if (!out.good()) {
+        error_out = "failed to write /sys/class/rtc/rtc0/wakealarm.";
+        Log::verbose("Failed while writing to sysfs wakealarm path.");
         return false;
     }
-
-    int rtc_fd = open(rtc_device_path_.c_str(), O_RDWR);
-    if (rtc_fd < 0) {
-        std::cerr << "Failed to open RTC device '" << rtc_device_path_
-                  << "': " << std::strerror(errno) << "\n";
-        return false;
-    }
-
-    struct rtc_wkalrm wkalrm{};
-    wkalrm.enabled = 1;
-    wkalrm.pending = 0;
-    wkalrm.time.tm_sec = rtc_tm.tm_sec;
-    wkalrm.time.tm_min = rtc_tm.tm_min;
-    wkalrm.time.tm_hour = rtc_tm.tm_hour;
-    wkalrm.time.tm_mday = rtc_tm.tm_mday;
-    wkalrm.time.tm_mon = rtc_tm.tm_mon;
-    wkalrm.time.tm_year = rtc_tm.tm_year;
-    wkalrm.time.tm_wday = -1;
-    wkalrm.time.tm_yday = -1;
-    wkalrm.time.tm_isdst = -1;
-
-    bool alarm_set = false;
-    if (ioctl(rtc_fd, RTC_WKALM_SET, &wkalrm) == 0) {
-        alarm_set = true;
-    } else if (errno == ENOTTY || errno == EINVAL) {
-        // Fallback for RTC drivers that only support legacy RTC_ALM_SET + RTC_AIE_ON
-        if (ioctl(rtc_fd, RTC_ALM_SET, &wkalrm.time) == 0 &&
-            ioctl(rtc_fd, RTC_AIE_ON, 0) == 0) {
-            alarm_set = true;
-        }
-    }
-
-    if (!alarm_set) {
-        std::cerr << "Failed to set RTC wake alarm on '" << rtc_device_path_
-                  << "': " << std::strerror(errno) << "\n";
-        close(rtc_fd);
-        return false;
-    }
-
-    close(rtc_fd);
     return true;
 }
 
-bool RtcWake::disable_alarm() const {
-    int rtc_fd = open(rtc_device_path_.c_str(), O_RDWR);
-    if (rtc_fd < 0) {
-        std::cerr << "Failed to open RTC device '" << rtc_device_path_
-                  << "': " << std::strerror(errno) << "\n";
+} // namespace
+
+bool RtcWake::clear_alarm(std::string& error_out) {
+    error_out.clear();
+    Log::verbose("Clearing existing RTC wake alarm.");
+    return write_sysfs("0", error_out);
+}
+
+bool RtcWake::set_alarm(std::time_t wake_time, std::string& error_out) {
+    error_out.clear();
+    if (wake_time <= 0) {
+        error_out = "invalid RTC wake timestamp.";
         return false;
     }
 
-    struct rtc_wkalrm wkalrm{};
-    wkalrm.enabled = 0;
-    bool disabled = (ioctl(rtc_fd, RTC_WKALM_SET, &wkalrm) == 0) ||
-                    (ioctl(rtc_fd, RTC_AIE_OFF, 0) == 0);
-
-    if (!disabled) {
-        std::cerr << "Failed to disable RTC alarm on '" << rtc_device_path_
-                  << "': " << std::strerror(errno) << "\n";
+    const std::time_t now = std::time(nullptr);
+    if (wake_time <= now) {
+        error_out = "RTC wake timestamp is in the past or already due.";
+        Log::verbose("Rejected stale RTC wake timestamp " +
+                     std::to_string(static_cast<long long>(wake_time)) +
+                     " (now=" + std::to_string(static_cast<long long>(now)) + ").");
+        return false;
     }
 
-    close(rtc_fd);
-    return disabled;
+    // Shift by local UTC offset because rtc0 stores local wall-clock time
+    std::tm local_tm{};
+    if (::localtime_r(&wake_time, &local_tm) == nullptr) {
+        error_out = "failed to convert wake time to local time.";
+        return false;
+    }
+    const std::time_t rtc_epoch = wake_time + local_tm.tm_gmtoff;
+
+    std::string clear_err;
+    if (!clear_alarm(clear_err)) {
+        Log::warning("Warning: could not clear previous RTC alarm: " + clear_err);
+    }
+
+    const std::string val = std::to_string(static_cast<long long>(rtc_epoch));
+    Log::verbose("Setting RTC wake alarm to epoch " + val +
+                 " (utc_epoch=" + std::to_string(static_cast<long long>(wake_time)) +
+                 ", gmtoff=" + std::to_string(local_tm.tm_gmtoff) + ")");
+    return write_sysfs(val.c_str(), error_out);
 }
 
-} // namespace suspend_sched
+} // namespace nap

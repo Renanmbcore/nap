@@ -1,6 +1,6 @@
 CXX      := g++
 CXXFLAGS := -std=c++23 -O2 -Wall -Wextra -Isrc
-LDFLAGS  := -lsystemd
+LDFLAGS  :=
 
 PREFIX   := /usr/local
 BINDIR   := $(PREFIX)/bin
@@ -10,22 +10,10 @@ SRCDIR   := src
 BUILDDIR := build
 
 SRCS     := $(SRCDIR)/main.cpp \
-            $(SRCDIR)/cancel_command.cpp \
-            $(SRCDIR)/cron_entry.cpp \
-            $(SRCDIR)/crontab.cpp \
-            $(SRCDIR)/dbus_suspend.cpp \
-            $(SRCDIR)/help.cpp \
-            $(SRCDIR)/list_command.cpp \
-            $(SRCDIR)/logger.cpp \
-            $(SRCDIR)/prompt.cpp \
-            $(SRCDIR)/rtc_wake.cpp \
-            $(SRCDIR)/schedule_command.cpp \
-            $(SRCDIR)/schedule_spec.cpp \
-            $(SRCDIR)/shell.cpp \
-            $(SRCDIR)/string_util.cpp \
-            $(SRCDIR)/suspend_sched.cpp \
-            $(SRCDIR)/time_util.cpp \
-            $(SRCDIR)/timezone_manager.cpp
+            $(SRCDIR)/commands.cpp \
+            $(SRCDIR)/console.cpp \
+            $(SRCDIR)/scheduler.cpp \
+            $(SRCDIR)/utils.cpp
 
 OBJS     := $(patsubst $(SRCDIR)/%.cpp,$(BUILDDIR)/%.o,$(SRCS))
 DEPS     := $(OBJS:.o=.d)

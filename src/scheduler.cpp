@@ -104,7 +104,7 @@ bool Scheduler::set_wake_alarm(std::time_t wake_time, std::string& error_out) {
     if (wake_time <= now) {
         error_out = "RTC wake timestamp is in the past or already due.";
         Console::verbose("Rejected stale RTC wake timestamp " + std::to_string(wake_time) +
-                     " (now=" + std::to_string(now) + ").");
+                         " (now=" + std::to_string(now) + ").");
         return false;
     }
 
@@ -121,8 +121,8 @@ bool Scheduler::set_wake_alarm(std::time_t wake_time, std::string& error_out) {
 
     const std::string value = std::to_string(rtc_epoch);
     Console::verbose("Setting RTC wake alarm to epoch " + value +
-                 " (utc_epoch=" + std::to_string(wake_time) +
-                 ", rtc_offset=" + std::to_string(rtc_offset) + ")");
+                     " (utc_epoch=" + std::to_string(wake_time) +
+                     ", rtc_offset=" + std::to_string(rtc_offset) + ")");
     return write_wake_alarm(value, error_out);
 }
 
@@ -557,7 +557,27 @@ std::string build_one_shot_line(std::time_t sleep_time,
 }
 
 bool within_conflict_window(std::time_t a, std::time_t b) {
-    return a != 0 && b != 0 && std::abs(std::difftime(a, b)) <= kConflictWindowSeconds;
+    return a != 0 && b != 0 && std::abs(std::difftime(a, b)) < kConflictWindowSeconds;
+}
+
+std::string unique_tag(const std::string& base_tag,
+                       const std::vector<Scheduler::Entry>& entries) {
+    auto exists = [&entries](const std::string& candidate) {
+        return std::any_of(entries.begin(), entries.end(),
+                           [&candidate](const Scheduler::Entry& entry) {
+                               return entry.tag == candidate;
+                           });
+    };
+
+    if (!exists(base_tag)) {
+        return base_tag;
+    }
+    for (int i = 2;; ++i) {
+        const std::string candidate = base_tag + "-" + std::to_string(i);
+        if (!exists(candidate)) {
+            return candidate;
+        }
+    }
 }
 
 // Describes how an existing job clashes with the new times, or returns nullptr.
@@ -588,45 +608,45 @@ const char* conflict_kind(const Scheduler::Entry& entry,
     return wake_clash ? "wake" : nullptr;
 }
 
-bool check_conflicts(std::time_t sleep_time, const WakeConfig& wake, std::string& error_out) {
+// Finds entries that conflict on sleep, wake, or both (within 60s), warns,
+// and offers to replace them. Returns false if the user declines or on error.
+bool resolve_conflicts(std::time_t sleep_time, const WakeConfig& wake, std::string& error_out) {
     const std::time_t now = std::time(nullptr);
     const std::time_t wake_time = wake.enabled ? wake.wake_time : 0;
     Console::verbose("Checking schedule conflicts within " +
-                 std::to_string(kConflictWindowSeconds) + " seconds (sleep=" +
-                 std::to_string(sleep_time) + ", wake=" + std::to_string(wake_time) + ")...");
+                     std::to_string(kConflictWindowSeconds) + " seconds (sleep=" +
+                     std::to_string(sleep_time) + ", wake=" + std::to_string(wake_time) + ")...");
 
     const auto entries = Scheduler::list_entries(error_out);
     if (!error_out.empty()) {
         return false;
     }
 
-    std::string conflicts;
+    std::vector<std::string> conflicting_tags;
+    std::string details;
     for (std::size_t i = 0; i < entries.size(); ++i) {
         const char* kind = conflict_kind(entries[i], sleep_time, wake_time, now);
         if (kind != nullptr) {
-            conflicts += "\n  " + std::to_string(i + 1) + ". " + kind + ": " +
-                         Scheduler::describe(entries[i]);
+            conflicting_tags.push_back(entries[i].tag);
+            details += "\n  " + std::to_string(i + 1) + ". " +
+                       Scheduler::describe(entries[i]);
         }
     }
 
-    if (conflicts.empty()) {
+    if (conflicting_tags.empty()) {
         return true;
     }
-    error_out = "schedule conflicts with an existing timer within " +
-                std::to_string(kConflictWindowSeconds) + " seconds:" + conflicts;
-    return false;
-}
 
-// Installing over a job with the same tag removes it, so that needs consent.
-bool confirm_replacement(const std::string& tag, std::string& error_out) {
-    const auto entries = Scheduler::list_entries(error_out);
-    if (!error_out.empty()) {
+    Console::warning("Warning: schedule conflicts within " +
+                     std::to_string(kConflictWindowSeconds) + " seconds:" + details);
+
+    if (!Console::confirm("Replace conflicting job(s)")) {
+        error_out = "kept existing job(s); nothing was scheduled.";
         return false;
     }
-    for (const auto& entry : entries) {
-        if (entry.tag == tag && !Console::confirm("Replace existing job: " +
-                                                 Scheduler::describe(entry))) {
-            error_out = "kept the existing job; nothing was scheduled.";
+
+    for (const auto& tag : conflicting_tags) {
+        if (!Scheduler::remove_block(tag, error_out)) {
             return false;
         }
     }
@@ -636,7 +656,7 @@ bool confirm_replacement(const std::string& tag, std::string& error_out) {
 bool suspend_now(const WakeConfig& wake, std::string& error_out) {
     error_out.clear();
     Console::verbose("Executing immediate suspend (wake_enabled=" +
-                 std::string(wake.enabled ? "true" : "false") + ")...");
+                     std::string(wake.enabled ? "true" : "false") + ")...");
     if (wake.enabled && wake.wake_time > 0 && !Scheduler::set_wake_alarm(wake.wake_time, error_out)) {
         return false;
     }
@@ -651,10 +671,15 @@ bool install_recurring(std::time_t first_sleep_time,
                        const std::string& tag,
                        bool remove_after_run,
                        std::string& error_out) {
-    if (!check_conflicts(first_sleep_time, wake, error_out) ||
-        !confirm_replacement(tag, error_out)) {
+    if (!resolve_conflicts(first_sleep_time, wake, error_out)) {
         return false;
     }
+
+    const auto entries = Scheduler::list_entries(error_out);
+    if (!error_out.empty()) {
+        return false;
+    }
+    const std::string block_tag = unique_tag(tag, entries);
 
     // Dated jobs keep the seconds of the requested time.
     std::tm first_sleep{};
@@ -663,18 +688,18 @@ bool install_recurring(std::time_t first_sleep_time,
 
     const std::string prefix = guard.empty() ? "" : guard + " && ";
     const std::string command =
-        build_payload_command(wake, remove_after_run ? tag : "", delay_seconds);
-    return Scheduler::install_block(tag, cron_expr + " " + prefix + command, error_out);
+        build_payload_command(wake, remove_after_run ? block_tag : "", delay_seconds);
+    return Scheduler::install_block(block_tag, cron_expr + " " + prefix + command, error_out);
 }
 
 } // namespace
 
 bool Scheduler::schedule_once(std::time_t sleep_time,
-                   const WakeConfig& wake,
-                   const std::string& tag,
-                   std::string& error_out) {
+                              const WakeConfig& wake,
+                              const std::string& tag,
+                              std::string& error_out) {
     Console::verbose("Scheduling one-shot suspend at epoch " + std::to_string(sleep_time));
-    if (!check_conflicts(sleep_time, wake, error_out)) {
+    if (!resolve_conflicts(sleep_time, wake, error_out)) {
         return false;
     }
 
@@ -687,10 +712,10 @@ bool Scheduler::schedule_once(std::time_t sleep_time,
 }
 
 bool Scheduler::schedule_repeat(std::time_t first_sleep_time,
-                     const WakeConfig& wake,
-                     const std::string& cron_expr,
-                     const std::string& tag,
-                     std::string& error_out) {
+                                const WakeConfig& wake,
+                                const std::string& cron_expr,
+                                const std::string& tag,
+                                std::string& error_out) {
     Console::verbose("Scheduling repeat entry tag='" + tag + "' cron='" + cron_expr + "'");
     return install_recurring(first_sleep_time, wake, cron_expr, "", tag, false, error_out);
 }

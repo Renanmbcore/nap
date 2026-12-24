@@ -34,7 +34,18 @@ bool parse_options(const std::vector<std::string>& args,
     out.time = args[0];
 
     for (std::size_t i = 1; i < args.size(); ++i) {
-        const std::string& option = args[i];
+        const std::string& raw_option = args[i];
+        std::string option = raw_option;
+        std::optional<std::string> inline_value;
+
+        if (raw_option.rfind("--", 0) == 0) {
+            const std::size_t eq = raw_option.find('=');
+            if (eq != std::string::npos) {
+                option = raw_option.substr(0, eq);
+                inline_value = raw_option.substr(eq + 1);
+            }
+        }
+
         std::optional<std::string>* value = nullptr;
         std::string missing_value_error;
 
@@ -48,15 +59,19 @@ bool parse_options(const std::vector<std::string>& args,
             value = &out.date;
             missing_value_error = "--date requires a date or range argument.";
         } else {
-            error_out = "unknown option: " + option;
+            error_out = "unknown option: " + raw_option;
             return false;
         }
 
-        if (i + 1 >= args.size()) {
-            error_out = missing_value_error;
-            return false;
+        if (inline_value) {
+            *value = *inline_value;
+        } else {
+            if (i + 1 >= args.size()) {
+                error_out = missing_value_error;
+                return false;
+            }
+            *value = args[++i];
         }
-        *value = args[++i];
 
         // "--repeat fri, sat, mon" arrives as several arguments; join them.
         while (value == &out.repeat && i + 1 < args.size() && !(*value)->empty() &&
@@ -92,13 +107,15 @@ bool resolve_wake(const std::optional<std::string>& wake_spec,
 void report_scheduled(const std::string& kind, const std::string& tag) {
     std::string error;
     const auto entries = Scheduler::list_entries(error);
-    if (error.empty()) {
+    if (error.empty() && !entries.empty()) {
         for (const auto& entry : entries) {
             if (entry.tag == tag) {
                 Console::success("Scheduled " + kind + ": " + Scheduler::describe(entry));
                 return;
             }
         }
+        Console::success("Scheduled " + kind + ": " + Scheduler::describe(entries.back()));
+        return;
     }
     Console::success("Scheduled " + kind + ".");
 }
@@ -243,7 +260,7 @@ std::string format_timestamp(std::time_t timestamp) {
 
 // The job that fires soonest; the first job if none has an upcoming time (next_out = 0).
 const Scheduler::Entry& soonest_entry(const std::vector<Scheduler::Entry>& entries,
-                                    std::time_t& next_out) {
+                                      std::time_t& next_out) {
     const std::time_t now = std::time(nullptr);
     std::size_t best_index = 0;
     next_out = 0;
@@ -408,8 +425,8 @@ const std::vector<HelpTopic>& help_topics() {
         {{"-v", "--verbose", "verbose"},
          "--verbose, -v\n"
          "  Print step-by-step diagnostic logs during execution.\n"},
-        {{"list", "-s", "--status", "status"},
-         "nap list | -s | --status\n"
+        {{"list", "-l", "--list", "-s", "--status", "status"},
+         "nap list | -l | --list | -s | --status\n"
          "  Show scheduled nap suspend jobs.\n"},
         {{"cancel", "-c", "--cancel"},
          "nap cancel [id|all] | -c [id|all] | --cancel [id|all]\n"
@@ -426,7 +443,7 @@ void Commands::help_overview() {
         << "nap - schedule system suspend with optional RTC wake\n\n"
         << "Usage:\n"
         << "  nap <time> [options]\n"
-        << "  nap list | -s | --status\n"
+        << "  nap list | -l | --list | -s | --status\n"
         << "  nap cancel [id|all] | -c [id|all] | --cancel [id|all]\n\n"
         << "Time formats:\n"
         << "  now                    Suspend immediately\n"
@@ -434,8 +451,8 @@ void Commands::help_overview() {
         << "  HH:MM[:SS]             Next occurrence of clock time\n\n"
         << "Options:\n"
         << "  -w, --wake <waketime>  Schedule RTC wake (HH:MM[:SS] or +duration, min 60s after suspend)\n"
-        << "  --repeat <pattern>     Recurring suspend (requires HH:MM[:SS], cannot use with --date)\n"
-        << "  --date <date|range>    Specific date or range (requires HH:MM[:SS], cannot use with --repeat)\n"
+        << "  --repeat <pattern>     Recurring suspend (HH:MM[:SS], e.g. daily, weekdays, mon,fri, fri...sun; no --date)\n"
+        << "  --date <date|range>    Specific date/range (HH:MM[:SS], e.g. 2026-12-31, 2026/12/31, 2026-12-24..2026-12-26; no --repeat)\n"
         << "  -y, --yes              Answer yes to every confirmation prompt\n"
         << "  -v, --verbose          Enable verbose debug logging\n"
         << "  -h, --help             Show this help message (use nap <option> --help for details)\n";

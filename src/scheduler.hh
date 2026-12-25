@@ -1,0 +1,67 @@
+#pragma once
+
+#include "utils.hh"
+
+#include <ctime>
+#include <string>
+#include <vector>
+
+namespace nap {
+
+struct WakeConfig {
+    bool enabled = false;
+    std::time_t wake_time = 0;
+    std::string wake_spec; // "HH:MM[:SS]" or "+duration"
+};
+
+// nap's cron jobs, and the suspend and wake actions they perform.
+class Scheduler {
+public:
+    struct Entry {
+        std::string tag;
+        std::string line;
+    };
+
+    // Suspends immediately instead if sleep_time has already passed.
+    static bool schedule_once(std::time_t sleep_time,
+                              const WakeConfig& wake,
+                              const std::string& tag,
+                              std::string& error_out);
+
+    static bool schedule_repeat(std::time_t first_sleep_time,
+                                const WakeConfig& wake,
+                                const std::string& cron_expr,
+                                const std::string& tag,
+                                std::string& error_out);
+
+    static bool schedule_date(const DateSpec& date,
+                              const WakeConfig& wake,
+                              std::string& error_out);
+
+    // Storage and interpretation of the jobs in the user's crontab.
+    static std::vector<Entry> list_entries(std::string& error_out);
+
+    // Adds the job, replacing any existing block with the same tag.
+    static bool install_block(const std::string& tag,
+                              const std::string& line,
+                              std::string& error_out);
+
+    static bool remove_block(const std::string& tag, std::string& error_out);
+
+    // The --wake argument of the job, or an empty string if it has none.
+    static std::string wake_spec(const std::string& line);
+
+    static bool next_trigger_time(const std::string& line, std::time_t now, std::time_t& next_out);
+
+    // Human-readable description of a job.
+    static std::string describe(const Entry& entry);
+
+    // Suspend and the RTC wake alarm.
+    // Suspends through logind D-Bus, falling back to systemctl.
+    static bool suspend(std::string& error_out);
+
+    static bool set_wake_alarm(std::time_t wake_time, std::string& error_out);
+    static bool clear_wake_alarm(std::string& error_out);
+};
+
+} // namespace nap

@@ -437,6 +437,36 @@ std::string format_ymd(int ymd) {
     return text.substr(0, 4) + "/" + text.substr(4, 2) + "/" + text.substr(6, 2);
 }
 
+// Cron lines are written a minute early, so a job for 00:00 is filed under the previous day.
+bool starts_previous_day(const CronFields& fields, const std::string& line) {
+    return runs_nap_now(line) && fields.hour == "23" && fields.minute == "59";
+}
+
+std::string shift_weekdays(const std::string& field, int days) {
+    if (field == "*") {
+        return field;
+    }
+    std::string shifted;
+    for (int day : field_values(field)) {
+        shifted += (shifted.empty() ? "" : ",") + std::to_string((day + days + 7) % 7);
+    }
+    return shifted;
+}
+
+int shift_ymd(int ymd, int days) {
+    std::tm when{};
+    when.tm_year = ymd / 10000 - 1900;
+    when.tm_mon = ymd / 100 % 100 - 1;
+    when.tm_mday = ymd % 100 + days;
+    when.tm_hour = 12;
+    std::time_t epoch = 0;
+    std::tm result{};
+    if (!Utils::to_epoch(when, epoch) || !Utils::to_tm(epoch, result)) {
+        return ymd;
+    }
+    return (result.tm_year + 1900) * 10000 + (result.tm_mon + 1) * 100 + result.tm_mday;
+}
+
 std::string describe_time(const CronFields& fields, const std::string& line) {
     int hour = std::atoi(fields.hour.c_str());
     int minute = std::atoi(fields.minute.c_str());
@@ -566,7 +596,7 @@ std::string Scheduler::describe(const Scheduler::Entry& entry) {
         return entry.line;
     }
 
-    const DateGuard guard = parse_date_guard(entry.line);
+    DateGuard guard = parse_date_guard(entry.line);
     std::time_t sleep_time = 0;
     const bool runs_once =
         guard.exact_year != -1 &&
@@ -586,6 +616,14 @@ std::string Scheduler::describe(const Scheduler::Entry& entry) {
         std::time_t wake_time = 0;
         if (runs_once && Utils::resolve_next_wake_time(wake, sleep_time, wake_time)) {
             text += " (" + format_date(wake_time) + ")";
+        }
+    }
+    // Show the days the system sleeps on, not the days cron starts the job.
+    if (starts_previous_day(fields, entry.line)) {
+        fields.weekday = shift_weekdays(fields.weekday, 1);
+        if (guard.has_range()) {
+            guard.min_ymd = shift_ymd(guard.min_ymd, 1);
+            guard.max_ymd = shift_ymd(guard.max_ymd, 1);
         }
     }
     text += describe_schedule(fields, guard);
@@ -909,13 +947,26 @@ bool install_recurring(std::time_t first_sleep_time,
         if (Utils::to_epoch(shifted_tm, shifted_epoch)) {
             std::tm prev_tm{};
             if (Utils::to_tm(shifted_epoch - 60, prev_tm)) {
+                // Moving back past midnight moves the date fields and the guard too.
+                const bool previous_day = shifted_tm.tm_hour == 0 && shifted_tm.tm_min == 0;
+                if (previous_day) {
+                    if (dom_s != "*") {
+                        dom_s = std::to_string(prev_tm.tm_mday);
+                        mon_s = std::to_string(prev_tm.tm_mon + 1);
+                    }
+                    dow_s = shift_weekdays(dow_s, -1);
+
+                    const DateGuard dates = parse_date_guard(guard);
+                    if (dates.has_range()) {
+                        effective_guard = Utils::range_guard(shift_ymd(dates.min_ymd, -1),
+                                                             shift_ymd(dates.max_ymd, -1));
+                    } else if (dates.exact_year != -1) {
+                        effective_guard = Utils::year_guard(prev_tm.tm_year + 1900);
+                    }
+                }
                 effective_cron = std::to_string(prev_tm.tm_min) + ' ' +
                                  std::to_string(prev_tm.tm_hour) + ' ' +
                                  dom_s + ' ' + mon_s + ' ' + dow_s;
-                if (!guard.empty()) {
-                    effective_guard = "[ \"$(date +\\%Y)\" = \"" +
-                                      std::to_string(prev_tm.tm_year + 1900) + "\" ]";
-                }
             }
         }
     }
@@ -986,7 +1037,14 @@ bool Scheduler::prompt_and_suspend(const WakeConfig& wake,
         return true;
     }
 
-    if (!suspend_now(wake, error_out)) {
+    // A relative wake counts from the suspend, not from the start of the notification.
+    WakeConfig final_wake = wake;
+    if (wake.enabled && Utils::is_relative_duration(wake.wake_spec)) {
+        (void)Utils::resolve_next_wake_time(wake.wake_spec, std::time(nullptr),
+                                            final_wake.wake_time);
+    }
+
+    if (!suspend_now(final_wake, error_out)) {
         return false;
     }
     if (!remove_tag.empty()) {

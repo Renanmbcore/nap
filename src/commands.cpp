@@ -441,6 +441,9 @@ const std::vector<HelpTopic>& help_topics() {
         {{"-y", "--yes", "yes"},
          "--yes, -y\n"
          "  Answer yes to every confirmation prompt (cancel, removal, replacement).\n"},
+        {{"--nowall", "nowall"},
+         "--nowall\n"
+         "  Suspend without showing the notification first.\n"},
         {{"-v", "--verbose", "verbose"},
          "--verbose, -v\n"
          "  Print step-by-step diagnostic logs during execution.\n"},
@@ -472,6 +475,7 @@ void Commands::help_overview() {
         << "  -w, --wake <waketime>  Schedule RTC wake (HH:MM[:SS] or +duration, min 60s after suspend)\n"
         << "  --repeat <pattern>     Recurring suspend (HH:MM[:SS], e.g. daily, weekdays, mon,fri, fri...sun; no --date)\n"
         << "  --date <date|range>    Specific date/range (HH:MM[:SS], e.g. 2026-12-31, 2026/12/31, 2026-12-24..2026-12-26; no --repeat)\n"
+        << "  --nowall               Suspend without the notification\n"
         << "  -y, --yes              Answer yes to every confirmation prompt\n"
         << "  -v, --verbose          Enable verbose debug logging\n"
         << "  -h, --help             Show this help message (use nap <option> --help for details)\n";

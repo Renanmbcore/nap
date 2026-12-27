@@ -58,6 +58,10 @@ public:
                                        std::time_t sleep_trigger,
                                        std::time_t& wake_out);
 
+    // Shell tests for cron lines, limiting a job to a year or to a YYYYMMDD range.
+    static std::string year_guard(int year);
+    static std::string range_guard(int first_ymd, int last_ymd);
+
     static std::string format_hhmm(int hour, int minute);
     static std::string format_hms(int hour, int minute, int second);
 

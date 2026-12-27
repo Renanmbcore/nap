@@ -1,5 +1,6 @@
 #include "commands.hh"
 #include "console.hh"
+#include "notifier.hh"
 
 #include <cstddef>
 #include <string>
@@ -14,6 +15,7 @@ struct ParsedArgs {
     bool yes = false;
     bool help = false;
     bool list = false;
+    bool nowall = false;
     std::string help_topic;
     std::string command; // "list", "cancel", "--cron-remove", "--notify-suspend", or empty
     std::vector<std::string> positionals;
@@ -60,6 +62,8 @@ bool parse_posix_args(const std::vector<std::string>& raw,
                 out.verbose = true;
             } else if (name == "yes") {
                 out.yes = true;
+            } else if (name == "nowall") {
+                out.nowall = true;
             } else if (name == "help") {
                 out.help = true;
                 if (out.help_topic.empty() && !out.positionals.empty()) {
@@ -170,6 +174,7 @@ int main(int argc, char* argv[]) {
 
     nap::Console::set_verbose(parsed.verbose);
     nap::Console::set_assume_yes(parsed.yes);
+    nap::Notifier::set_nowall(parsed.nowall);
 
     if (parsed.help) {
         nap::Commands::help(parsed.help_topic);

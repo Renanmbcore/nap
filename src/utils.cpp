@@ -245,6 +245,17 @@ bool Utils::resolve_next_wake_time(const std::string& wake_spec,
            (wake_out - sleep_trigger) >= static_cast<std::time_t>(kMinWakeGapSeconds);
 }
 
+// In a crontab, '%' must be escaped.
+std::string Utils::year_guard(int year) {
+    return "[ \"$(date +\\%Y)\" = \"" + std::to_string(year) + "\" ]";
+}
+
+std::string Utils::range_guard(int first_ymd, int last_ymd) {
+    const std::string today = "[ \"$(date +\\%Y\\%m\\%d)\" ";
+    return today + "-ge " + std::to_string(first_ymd) + " ] && " +
+           today + "-le " + std::to_string(last_ymd) + " ]";
+}
+
 std::string Utils::format_hhmm(int hour, int minute) {
     char buffer[8];
     std::snprintf(buffer, sizeof(buffer), "%02d:%02d", hour, minute);
@@ -474,17 +485,6 @@ int ymd(const Date& date) {
     return date.year * 10000 + date.month * 100 + date.day;
 }
 
-// In a crontab, '%' must be escaped.
-std::string year_guard(int year) {
-    return "[ \"$(date +\\%Y)\" = \"" + std::to_string(year) + "\" ]";
-}
-
-std::string range_guard(int first_ymd, int last_ymd) {
-    const std::string today = "[ \"$(date +\\%Y\\%m\\%d)\" ";
-    return today + "-ge " + std::to_string(first_ymd) + " ] && " +
-           today + "-le " + std::to_string(last_ymd) + " ]";
-}
-
 std::string clock_fields(const ParsedClockTime& clock) {
     return std::to_string(clock.minute) + " " + std::to_string(clock.hour);
 }
@@ -509,7 +509,7 @@ bool parse_single_date(const std::string& text,
     out.first_sleep_time = sleep_time;
     out.cron_expr = clock_fields(clock) + " " + std::to_string(date.day) + " " +
                     std::to_string(date.month) + " *";
-    out.guard = year_guard(date.year);
+    out.guard = Utils::year_guard(date.year);
     out.tag = text;
     out.single_day = true;
     return true;
@@ -546,7 +546,7 @@ bool parse_date_range(const std::string& text,
 
     out.first_sleep_time = first_sleep;
     out.cron_expr = clock_fields(clock) + " * * *";
-    out.guard = range_guard(ymd(start), ymd(end));
+    out.guard = Utils::range_guard(ymd(start), ymd(end));
     out.tag = start_text + ".." + end_text;
     out.single_day = false;
     return true;

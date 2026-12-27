@@ -11,6 +11,8 @@ public:
     static int list();
     // Used by cron lines to delete a one-shot job after it has run.
     static int remove_finished(const std::vector<std::string>& args);
+    // Internal hook invoked by cron to show a 15s resident prompt before suspending.
+    static int notify_suspend(const std::vector<std::string>& args);
     static int cancel(const std::vector<std::string>& args);
     static int schedule(const std::vector<std::string>& args);
 

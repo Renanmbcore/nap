@@ -15,12 +15,12 @@ struct ParsedArgs {
     bool help = false;
     bool list = false;
     std::string help_topic;
-    std::string command; // "list", "cancel", "--cron-remove", or empty for schedule
+    std::string command; // "list", "cancel", "--cron-remove", "--notify-suspend", or empty
     std::vector<std::string> positionals;
 };
 
 bool takes_value_long(const std::string& name) {
-    return name == "wake" || name == "repeat" || name == "date";
+    return name == "wake" || name == "repeat" || name == "date" || name == "tag";
 }
 
 bool takes_value_short(char opt) {
@@ -37,7 +37,7 @@ bool parse_posix_args(const std::vector<std::string>& raw,
 
         if (end_of_options || arg == "-" || arg.empty() || arg[0] != '-') {
             if (out.command.empty() && out.positionals.empty() &&
-                (arg == "list" || arg == "cancel" || arg == "--cron-remove")) {
+                (arg == "list" || arg == "cancel" || arg == "--cron-remove" || arg == "--notify-suspend")) {
                 out.command = arg;
             } else {
                 out.positionals.push_back(arg);
@@ -92,6 +92,8 @@ bool parse_posix_args(const std::vector<std::string>& raw,
                 }
             } else if (name == "cron-remove") {
                 out.command = "--cron-remove";
+            } else if (name == "notify-suspend") {
+                out.command = "--notify-suspend";
             } else {
                 error_out = "unknown option: --" + name;
                 return false;
@@ -99,7 +101,6 @@ bool parse_posix_args(const std::vector<std::string>& raw,
             continue;
         }
 
-        // Short options (including bundled clusters like -yv or -lw <val>).
         for (std::size_t j = 1; j < arg.size(); ++j) {
             const char opt = arg[j];
             if (opt == 'v') {
@@ -149,7 +150,6 @@ bool parse_posix_args(const std::vector<std::string>& raw,
 } // namespace nap
 
 int main(int argc, char* argv[]) {
-    // The wake alarm, suspending from cron and root's crontab all need root.
     if (::geteuid() != 0) {
         nap::Console::error("Nap requires sudo.");
         return 1;
@@ -188,6 +188,11 @@ int main(int argc, char* argv[]) {
         std::vector<std::string> rm_args = {"--cron-remove"};
         rm_args.insert(rm_args.end(), parsed.positionals.begin(), parsed.positionals.end());
         return nap::Commands::remove_finished(rm_args);
+    }
+    if (parsed.command == "--notify-suspend") {
+        std::vector<std::string> notify_args = {"--notify-suspend"};
+        notify_args.insert(notify_args.end(), parsed.positionals.begin(), parsed.positionals.end());
+        return nap::Commands::notify_suspend(notify_args);
     }
 
     if (parsed.positionals.empty()) {

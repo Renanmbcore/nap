@@ -13,7 +13,8 @@ SRCS     := $(SRCDIR)/main.cpp \
             $(SRCDIR)/commands.cpp \
             $(SRCDIR)/console.cpp \
             $(SRCDIR)/scheduler.cpp \
-            $(SRCDIR)/utils.cpp
+            $(SRCDIR)/utils.cpp \
+            $(SRCDIR)/notifier.cpp
 
 OBJS     := $(patsubst $(SRCDIR)/%.cpp,$(BUILDDIR)/%.o,$(SRCS))
 DEPS     := $(OBJS:.o=.d)

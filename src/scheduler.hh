@@ -22,7 +22,6 @@ public:
         std::string line;
     };
 
-    // Suspends immediately instead if sleep_time has already passed.
     static bool schedule_once(std::time_t sleep_time,
                               const WakeConfig& wake,
                               const std::string& tag,
@@ -31,33 +30,36 @@ public:
     static bool schedule_repeat(std::time_t first_sleep_time,
                                 const WakeConfig& wake,
                                 const std::string& cron_expr,
-                                const std::string& tag,
+                                std::string& tag,
                                 std::string& error_out);
 
-    static bool schedule_date(const DateSpec& date,
+    static bool schedule_date(DateSpec& date,
                               const WakeConfig& wake,
                               std::string& error_out);
 
-    // Storage and interpretation of the jobs in the user's crontab.
+    static bool check_immediate_conflicts(std::time_t now,
+                                          const WakeConfig& wake,
+                                          std::string& error_out);
+
+    // Shared 15s resident notification -> Skip / Delay 5m / Proceed suspend flow.
+    static bool prompt_and_suspend(const WakeConfig& wake,
+                                   const std::string& remove_tag,
+                                   std::string& error_out);
+
     static std::vector<Entry> list_entries(std::string& error_out);
 
-    // Adds the job, replacing any existing block with the same tag.
     static bool install_block(const std::string& tag,
                               const std::string& line,
                               std::string& error_out);
 
     static bool remove_block(const std::string& tag, std::string& error_out);
 
-    // The --wake argument of the job, or an empty string if it has none.
     static std::string wake_spec(const std::string& line);
 
     static bool next_trigger_time(const std::string& line, std::time_t now, std::time_t& next_out);
 
-    // Human-readable description of a job.
     static std::string describe(const Entry& entry);
 
-    // Suspend and the RTC wake alarm.
-    // Suspends through logind D-Bus, falling back to systemctl.
     static bool suspend(std::string& error_out);
 
     static bool set_wake_alarm(std::time_t wake_time, std::string& error_out);

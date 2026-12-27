@@ -1,16 +1,22 @@
 #include "scheduler.hh"
 
 #include "console.hh"
+#include "notifier.hh"
 #include "utils.hh"
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <thread>
+#include <chrono>
 #include <unistd.h>
 #include <vector>
 
@@ -24,6 +30,39 @@ constexpr const char* kLogindSuspendCommand =
     "--method org.freedesktop.login1.Manager.Suspend true >/dev/null 2>&1";
 
 constexpr const char* kSystemctlSuspendCommand = "systemctl suspend >/dev/null 2>&1";
+
+constexpr int kNotifyLeadSeconds = 15;
+
+// Cron lines start a minute early, then sleep until the notification is due,
+// or until the target time itself with --nowall.
+int cron_lead_seconds(bool nowall) {
+    return nowall ? 60 : 60 - kNotifyLeadSeconds;
+}
+
+// True for a cron line written by nap: the quoted binary followed by the
+// notify hook, or by "now" in lines written by older builds.
+bool runs_nap_now(const std::string& line) {
+    return line.find("' --notify-suspend") != std::string::npos ||
+           line.find("' now") != std::string::npos;
+}
+
+bool shift_cron_minute_back(std::time_t target_time,
+                            std::tm& cron_tm_out,
+                            int& lead_sleep_out) {
+    std::tm target_tm{};
+    if (!Utils::to_tm(target_time, target_tm)) {
+        return false;
+    }
+
+    const int target_sec = target_tm.tm_sec;
+    const std::time_t shifted_epoch = target_time - 60;
+    if (!Utils::to_tm(shifted_epoch, cron_tm_out)) {
+        return false;
+    }
+
+    lead_sleep_out = cron_lead_seconds(Notifier::nowall()) + target_sec;
+    return true;
+}
 
 } // namespace
 
@@ -51,7 +90,7 @@ namespace {
 
 constexpr const char* kWakeAlarmPath = "/sys/class/rtc/rtc0/wakealarm";
 constexpr const char* kRtcClockPath = "/sys/class/rtc/rtc0/since_epoch";
-constexpr long kOffsetStepSeconds = 15 * 60; // every time zone offset is a multiple
+constexpr long kOffsetStepSeconds = 15 * 60;
 
 bool write_wake_alarm(const std::string& value, std::string& error_out) {
     Console::verbose("Writing '" + value + "' to " + kWakeAlarmPath);
@@ -71,8 +110,6 @@ bool write_wake_alarm(const std::string& value, std::string& error_out) {
     return true;
 }
 
-// How far the hardware clock is ahead of UTC. It is measured, because the clock
-// may hold UTC or local time. Rounding absorbs ordinary clock drift.
 bool read_rtc_offset(std::time_t now, long& offset_out, std::string& error_out) {
     std::ifstream in(kRtcClockPath);
     long long rtc_now = 0;
@@ -137,7 +174,6 @@ bool read(std::string& content_out, std::string& error_out) {
     int exit_code = 0;
     const std::string output = Utils::capture_output("crontab -l 2>/dev/null", exit_code);
 
-    // Exit code 1 with no output is how crontab reports "no crontab yet".
     const bool has_no_crontab = exit_code == 1 && output.empty();
     if (exit_code != 0 && !has_no_crontab) {
         error_out = "failed to read crontab.";
@@ -147,7 +183,6 @@ bool read(std::string& content_out, std::string& error_out) {
     return true;
 }
 
-// Saves the crontab as it was before nap changes it.
 bool back_up(const std::string& previous, std::string& error_out) {
     const char* home = std::getenv("HOME");
     if (home == nullptr || *home == '\0') {
@@ -159,7 +194,7 @@ bool back_up(const std::string& previous, std::string& error_out) {
     const auto path = directory / "crontab.bak";
     Console::verbose("Backing up crontab to " + path.string() + "...");
 
-    std::error_code ignored; // a failure here shows up when writing the file
+    std::error_code ignored;
     std::filesystem::create_directories(directory, ignored);
     std::ofstream out(path, std::ios::trunc);
     out << previous;
@@ -250,7 +285,6 @@ bool Scheduler::install_block(const std::string& tag, const std::string& line, s
         return false;
     }
 
-    // without_block() always ends non-empty output with a newline.
     const std::string updated = without_block(content, tag) +
                                 kBeginPrefix + tag + '\n' +
                                 line + '\n' +
@@ -280,7 +314,6 @@ struct CronFields {
     std::string weekday;
 };
 
-// Date restrictions that nap expresses as shell tests; -1 means not present.
 struct DateGuard {
     int exact_year = -1;
     int min_ymd = -1;
@@ -301,7 +334,6 @@ bool parse_fields(const std::string& line, CronFields& out) {
                              out.weekday);
 }
 
-// Values of a numeric cron field such as "5", "1-5" or "6,0". Other tokens are skipped.
 std::vector<int> field_values(const std::string& field) {
     std::vector<int> values;
     std::istringstream input(field);
@@ -331,7 +363,6 @@ bool field_matches(const std::string& field, int actual) {
     return std::find(values.begin(), values.end(), actual) != values.end();
 }
 
-// Cron accepts both 0 and 7 for Sunday.
 bool weekday_matches(const std::string& field, int weekday) {
     return field_matches(field, weekday) || (weekday == 0 && field_matches(field, 7));
 }
@@ -352,7 +383,6 @@ std::string describe_weekdays(const std::string& field) {
     return names.empty() ? field : names;
 }
 
-// The delay of the job's leading "sleep N" command, or 0.
 int sleep_offset_seconds(const std::string& line) {
     const std::string marker = "sleep ";
     const std::size_t pos = line.find(marker);
@@ -360,10 +390,16 @@ int sleep_offset_seconds(const std::string& line) {
         return 0;
     }
     const int seconds = std::atoi(line.c_str() + pos + marker.size());
-    return seconds > 0 ? seconds : 0;
+    if (seconds <= 0) {
+        return 0;
+    }
+    const int lead = cron_lead_seconds(line.find(" --nowall") != std::string::npos);
+    if (runs_nap_now(line) && seconds >= lead) {
+        return seconds - lead;
+    }
+    return seconds;
 }
 
-// Reads the fixed-width number that follows token, or -1.
 int number_after(const std::string& line, const std::string& token, std::size_t width) {
     const std::size_t pos = line.find(token);
     if (pos == std::string::npos || pos + token.size() + width > line.size()) {
@@ -401,20 +437,56 @@ std::string format_ymd(int ymd) {
     return text.substr(0, 4) + "/" + text.substr(4, 2) + "/" + text.substr(6, 2);
 }
 
+// Cron lines are written a minute early, so a job for 00:00 is filed under the previous day.
+bool starts_previous_day(const CronFields& fields, const std::string& line) {
+    return runs_nap_now(line) && fields.hour == "23" && fields.minute == "59";
+}
+
+std::string shift_weekdays(const std::string& field, int days) {
+    if (field == "*") {
+        return field;
+    }
+    std::string shifted;
+    for (int day : field_values(field)) {
+        shifted += (shifted.empty() ? "" : ",") + std::to_string((day + days + 7) % 7);
+    }
+    return shifted;
+}
+
+int shift_ymd(int ymd, int days) {
+    std::tm when{};
+    when.tm_year = ymd / 10000 - 1900;
+    when.tm_mon = ymd / 100 % 100 - 1;
+    when.tm_mday = ymd % 100 + days;
+    when.tm_hour = 12;
+    std::time_t epoch = 0;
+    std::tm result{};
+    if (!Utils::to_epoch(when, epoch) || !Utils::to_tm(epoch, result)) {
+        return ymd;
+    }
+    return (result.tm_year + 1900) * 10000 + (result.tm_mon + 1) * 100 + result.tm_mday;
+}
+
 std::string describe_time(const CronFields& fields, const std::string& line) {
-    const int hour = std::atoi(fields.hour.c_str());
-    const int minute = std::atoi(fields.minute.c_str());
+    int hour = std::atoi(fields.hour.c_str());
+    int minute = std::atoi(fields.minute.c_str());
     const int seconds = sleep_offset_seconds(line);
+
+    if (runs_nap_now(line)) {
+        minute += 1;
+        if (minute >= 60) {
+            minute -= 60;
+            hour = (hour + 1) % 24;
+        }
+    }
+
     return seconds > 0 ? Utils::format_hms(hour, minute, seconds)
                        : Utils::format_hhmm(hour, minute);
 }
 
 std::string describe_schedule(const CronFields& fields, const DateGuard& guard) {
-    if (guard.exact_year != -1 && fields.day != "*" && fields.month != "*") {
-        char date[32];
-        std::snprintf(date, sizeof(date), "%04d/%02d/%02d", guard.exact_year,
-                      std::atoi(fields.month.c_str()), std::atoi(fields.day.c_str()));
-        return std::string(" on ") + date;
+    if (guard.exact_year != -1) {
+        return "";
     }
     if (guard.has_range()) {
         return " from " + format_ymd(guard.min_ymd) + " to " + format_ymd(guard.max_ymd);
@@ -423,6 +495,28 @@ std::string describe_schedule(const CronFields& fields, const DateGuard& guard) 
         return " every " + describe_weekdays(fields.weekday);
     }
     return " every day";
+}
+
+std::string format_date(std::time_t timestamp) {
+    std::tm when{};
+    Utils::to_tm(timestamp, when);
+    char buffer[16];
+    const std::size_t length = std::strftime(buffer, sizeof(buffer), "%Y/%m/%d", &when);
+    return std::string(buffer, length);
+}
+
+bool single_run_time(const CronFields& fields,
+                     const DateGuard& guard,
+                     int seconds,
+                     std::time_t& out) {
+    std::tm when{};
+    when.tm_year = guard.exact_year - 1900;
+    when.tm_mon = std::atoi(fields.month.c_str()) - 1;
+    when.tm_mday = std::atoi(fields.day.c_str());
+    when.tm_hour = std::atoi(fields.hour.c_str());
+    when.tm_min = std::atoi(fields.minute.c_str());
+    when.tm_sec = seconds;
+    return Utils::to_epoch(when, out);
 }
 
 } // namespace
@@ -458,9 +552,11 @@ bool Scheduler::next_trigger_time(const std::string& line,
     }
 
     const int offset = sleep_offset_seconds(line);
+    const int notify_shift = runs_nap_now(line) ? 60 : 0;
     const DateGuard guard = parse_date_guard(line);
 
-    std::time_t cursor = (now / 60) * 60;
+    // A trigger can be up to two minutes after its cron minute.
+    std::time_t cursor = (now / 60) * 60 - 60;
     const std::time_t limit = cursor + kSearchLimitSeconds;
     while (cursor < limit) {
         std::tm current{};
@@ -473,7 +569,6 @@ bool Scheduler::next_trigger_time(const std::string& line,
                                   weekday_matches(fields.weekday, current.tm_wday) &&
                                   guard.allows(year, ymd);
         if (!date_matches) {
-            // Skip to the next midnight, so that distant dates stay cheap to reach.
             current.tm_mday += 1;
             current.tm_hour = 0;
             current.tm_min = 0;
@@ -485,8 +580,9 @@ bool Scheduler::next_trigger_time(const std::string& line,
         }
 
         if (field_matches(fields.minute, current.tm_min) &&
-            field_matches(fields.hour, current.tm_hour) && cursor + offset >= now) {
-            next_out = cursor + offset;
+            field_matches(fields.hour, current.tm_hour) &&
+            cursor + notify_shift + offset >= now) {
+            next_out = cursor + notify_shift + offset;
             return true;
         }
         cursor += 60;
@@ -500,18 +596,45 @@ std::string Scheduler::describe(const Scheduler::Entry& entry) {
         return entry.line;
     }
 
+    DateGuard guard = parse_date_guard(entry.line);
+    std::time_t sleep_time = 0;
+    const bool runs_once =
+        guard.exact_year != -1 &&
+        single_run_time(fields, guard, sleep_offset_seconds(entry.line), sleep_time);
+    if (runs_once && runs_nap_now(entry.line)) {
+        sleep_time += 60;
+    }
+
     std::string text = "the system will sleep at " + describe_time(fields, entry.line);
+    if (runs_once) {
+        text += " (" + format_date(sleep_time) + ")";
+    }
+
     const std::string wake = wake_spec(entry.line);
     if (!wake.empty()) {
         text += " and wake at " + wake;
+        std::time_t wake_time = 0;
+        if (runs_once && Utils::resolve_next_wake_time(wake, sleep_time, wake_time)) {
+            text += " (" + format_date(wake_time) + ")";
+        }
     }
-    text += describe_schedule(fields, parse_date_guard(entry.line));
+    // Show the days the system sleeps on, not the days cron starts the job.
+    if (starts_previous_day(fields, entry.line)) {
+        fields.weekday = shift_weekdays(fields.weekday, 1);
+        if (guard.has_range()) {
+            guard.min_ymd = shift_ymd(guard.min_ymd, 1);
+            guard.max_ymd = shift_ymd(guard.max_ymd, 1);
+        }
+    }
+    text += describe_schedule(fields, guard);
     return text;
 }
 
 namespace {
 
-constexpr long kConflictWindowSeconds = 60;
+constexpr long kSameEntryWindowSeconds = 60;
+constexpr long kCrossEntryWindowSeconds = 300;
+constexpr int kMaxSampledTriggers = 14;
 
 std::string binary_path() {
     char buffer[4096];
@@ -531,33 +654,183 @@ std::string build_payload_command(const WakeConfig& wake,
     if (delay_seconds > 0) {
         command << "sleep " << delay_seconds << " && ";
     }
-    command << binary << " now";
+    command << binary << " --notify-suspend";
+    if (Notifier::nowall()) {
+        command << " --nowall";
+    }
     if (wake.enabled && !wake.wake_spec.empty()) {
         command << " --wake " << Utils::shell_quote(wake.wake_spec);
     }
     if (!remove_tag.empty()) {
-        command << " && " << binary << " --cron-remove " << Utils::shell_quote(remove_tag);
+        command << " --tag " << Utils::shell_quote(remove_tag);
     }
     return command.str();
 }
 
-// A cron line guarded by year, so it matches in a single year only.
 std::string build_one_shot_line(std::time_t sleep_time,
                                 const WakeConfig& wake,
                                 const std::string& tag) {
-    std::tm when{};
-    Utils::to_tm(sleep_time, when);
+    std::tm cron_tm{};
+    int lead_sleep = cron_lead_seconds(Notifier::nowall());
+    if (!shift_cron_minute_back(sleep_time, cron_tm, lead_sleep)) {
+        Utils::to_tm(sleep_time, cron_tm);
+        lead_sleep = 0;
+    }
 
     std::ostringstream line;
-    line << when.tm_min << ' ' << when.tm_hour << ' ' << when.tm_mday << ' '
-         << (when.tm_mon + 1) << " * "
-         << "[ \"$(date +\\%Y)\" = \"" << (when.tm_year + 1900) << "\" ] && "
-         << build_payload_command(wake, tag, when.tm_sec);
+    line << cron_tm.tm_min << ' ' << cron_tm.tm_hour << ' ' << cron_tm.tm_mday << ' '
+         << (cron_tm.tm_mon + 1) << " * "
+         << "[ \"$(date +\\%Y)\" = \"" << (cron_tm.tm_year + 1900) << "\" ] && "
+         << build_payload_command(wake, tag, lead_sleep);
     return line.str();
 }
 
-bool within_conflict_window(std::time_t a, std::time_t b) {
-    return a != 0 && b != 0 && std::abs(std::difftime(a, b)) < kConflictWindowSeconds;
+bool within_window(std::time_t a, std::time_t b, long window_seconds) {
+    return a != 0 && b != 0 && std::abs(std::difftime(a, b)) < window_seconds;
+}
+
+std::vector<std::time_t> collect_triggers(const std::string& line,
+                                          std::time_t from,
+                                          int max_count = kMaxSampledTriggers) {
+    std::vector<std::time_t> triggers;
+    std::time_t cursor = from;
+    for (int i = 0; i < max_count; ++i) {
+        std::time_t next = 0;
+        if (!Scheduler::next_trigger_time(line, cursor, next)) {
+            break;
+        }
+        triggers.push_back(next);
+        cursor = next + 60;
+    }
+    return triggers;
+}
+
+const char* pair_conflict_kind(std::time_t new_sleep,
+                               std::time_t new_wake,
+                               std::time_t existing_sleep,
+                               std::time_t existing_wake,
+                               long window_seconds) {
+    const bool sleep_sleep = within_window(existing_sleep, new_sleep, window_seconds);
+    const bool wake_wake = within_window(existing_wake, new_wake, window_seconds);
+    const bool new_sleep_vs_old_wake = within_window(new_sleep, existing_wake, window_seconds);
+    const bool new_wake_vs_old_sleep = within_window(new_wake, existing_sleep, window_seconds);
+
+    if (sleep_sleep && wake_wake) {
+        return "sleep & wake";
+    }
+    if (sleep_sleep) {
+        return "sleep";
+    }
+    if (wake_wake) {
+        return "wake";
+    }
+    if (new_sleep_vs_old_wake) {
+        return "sleep vs existing wake";
+    }
+    if (new_wake_vs_old_sleep) {
+        return "wake vs existing sleep";
+    }
+    return nullptr;
+}
+
+const char* entry_conflict_kind(const Scheduler::Entry& entry,
+                                const std::string& candidate_tag,
+                                const std::vector<std::time_t>& new_sleeps,
+                                const WakeConfig& new_wake,
+                                std::time_t now,
+                                long& used_window_out) {
+    const auto existing_sleeps = collect_triggers(entry.line, now);
+    if (existing_sleeps.empty()) {
+        return nullptr;
+    }
+    const std::string existing_wake_spec = Scheduler::wake_spec(entry.line);
+    const bool same_entry = !candidate_tag.empty() && entry.tag == candidate_tag;
+    used_window_out = same_entry ? kSameEntryWindowSeconds : kCrossEntryWindowSeconds;
+
+    for (std::time_t new_sleep : new_sleeps) {
+        std::time_t new_wake_time = 0;
+        if (new_wake.enabled && !new_wake.wake_spec.empty()) {
+            Utils::resolve_next_wake_time(new_wake.wake_spec, new_sleep, new_wake_time);
+        } else if (new_wake.enabled) {
+            new_wake_time = new_wake.wake_time;
+        }
+
+        for (std::time_t existing_sleep : existing_sleeps) {
+            std::time_t existing_wake_time = 0;
+            if (!existing_wake_spec.empty()) {
+                Utils::resolve_next_wake_time(existing_wake_spec, existing_sleep, existing_wake_time);
+            }
+            if (const char* kind = pair_conflict_kind(
+                    new_sleep, new_wake_time, existing_sleep, existing_wake_time, used_window_out)) {
+                return kind;
+            }
+        }
+    }
+    return nullptr;
+}
+
+bool is_recurring_entry(const Scheduler::Entry& entry) {
+    return parse_date_guard(entry.line).exact_year == -1;
+}
+
+bool resolve_conflicts(const std::string& candidate_tag,
+                       const std::vector<std::time_t>& new_sleeps,
+                       const WakeConfig& wake,
+                       bool new_is_one_shot,
+                       std::string& error_out) {
+    const std::time_t now = std::time(nullptr);
+    const auto entries = Scheduler::list_entries(error_out);
+    if (!error_out.empty()) {
+        return false;
+    }
+
+    std::vector<std::string> removable_tags;
+    bool hits_recurring = false;
+    std::string details;
+
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        long used_window = kCrossEntryWindowSeconds;
+        const char* kind = entry_conflict_kind(
+            entries[i], candidate_tag, new_sleeps, wake, now, used_window);
+        if (kind == nullptr) {
+            continue;
+        }
+        if (new_is_one_shot && is_recurring_entry(entries[i])) {
+            hits_recurring = true;
+        }
+        removable_tags.push_back(entries[i].tag);
+        details += "\n  " + std::to_string(i + 1) + ". [" + kind + ", " +
+                   std::to_string(used_window) + "s] " + Scheduler::describe(entries[i]);
+    }
+
+    if (removable_tags.empty()) {
+        return true;
+    }
+
+    Console::warning("Warning: schedule conflicts detected (cross-entry " +
+                     std::to_string(kCrossEntryWindowSeconds) + "s / same-entry " +
+                     std::to_string(kSameEntryWindowSeconds) + "s):" + details);
+
+    if (hits_recurring) {
+        Console::warning("Note: replacing would delete the entire recurring job(s) listed above.");
+        if (!Console::confirm("Proceed anyway and keep recurring job(s) intact")) {
+            error_out = "kept existing job(s); nothing was scheduled.";
+            return false;
+        }
+        return true;
+    }
+
+    if (!Console::confirm("Replace conflicting job(s)")) {
+        error_out = "kept existing job(s); nothing was scheduled.";
+        return false;
+    }
+
+    for (const auto& tag : removable_tags) {
+        if (!Scheduler::remove_block(tag, error_out)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::string unique_tag(const std::string& base_tag,
@@ -580,79 +853,6 @@ std::string unique_tag(const std::string& base_tag,
     }
 }
 
-// Describes how an existing job clashes with the new times, or returns nullptr.
-const char* conflict_kind(const Scheduler::Entry& entry,
-                          std::time_t sleep_time,
-                          std::time_t wake_time,
-                          std::time_t now) {
-    std::time_t entry_sleep = 0;
-    if (!Scheduler::next_trigger_time(entry.line, now, entry_sleep)) {
-        return nullptr;
-    }
-    const bool sleep_clash = within_conflict_window(entry_sleep, sleep_time);
-
-    bool wake_clash = false;
-    const std::string wake_spec = Scheduler::wake_spec(entry.line);
-    std::time_t entry_wake = 0;
-    if (wake_time != 0 && !wake_spec.empty() &&
-        Utils::resolve_next_wake_time(wake_spec, entry_sleep, entry_wake)) {
-        wake_clash = within_conflict_window(entry_wake, wake_time);
-    }
-
-    if (sleep_clash && wake_clash) {
-        return "sleep & wake";
-    }
-    if (sleep_clash) {
-        return "sleep";
-    }
-    return wake_clash ? "wake" : nullptr;
-}
-
-// Finds entries that conflict on sleep, wake, or both (within 60s), warns,
-// and offers to replace them. Returns false if the user declines or on error.
-bool resolve_conflicts(std::time_t sleep_time, const WakeConfig& wake, std::string& error_out) {
-    const std::time_t now = std::time(nullptr);
-    const std::time_t wake_time = wake.enabled ? wake.wake_time : 0;
-    Console::verbose("Checking schedule conflicts within " +
-                     std::to_string(kConflictWindowSeconds) + " seconds (sleep=" +
-                     std::to_string(sleep_time) + ", wake=" + std::to_string(wake_time) + ")...");
-
-    const auto entries = Scheduler::list_entries(error_out);
-    if (!error_out.empty()) {
-        return false;
-    }
-
-    std::vector<std::string> conflicting_tags;
-    std::string details;
-    for (std::size_t i = 0; i < entries.size(); ++i) {
-        const char* kind = conflict_kind(entries[i], sleep_time, wake_time, now);
-        if (kind != nullptr) {
-            conflicting_tags.push_back(entries[i].tag);
-            details += "\n  " + std::to_string(i + 1) + ". " +
-                       Scheduler::describe(entries[i]);
-        }
-    }
-
-    if (conflicting_tags.empty()) {
-        return true;
-    }
-
-    Console::warning("Warning: schedule conflicts within " +
-                     std::to_string(kConflictWindowSeconds) + " seconds:" + details);
-
-    if (!Console::confirm("Replace conflicting job(s)")) {
-        error_out = "kept existing job(s); nothing was scheduled.";
-        return false;
-    }
-
-    for (const auto& tag : conflicting_tags) {
-        if (!Scheduler::remove_block(tag, error_out)) {
-            return false;
-        }
-    }
-    return true;
-}
-
 bool suspend_now(const WakeConfig& wake, std::string& error_out) {
     error_out.clear();
     Console::verbose("Executing immediate suspend (wake_enabled=" +
@@ -663,15 +863,62 @@ bool suspend_now(const WakeConfig& wake, std::string& error_out) {
     return Scheduler::suspend(error_out);
 }
 
-// guard is an optional shell test that must pass for the job to run.
+// For a sleep time too close for cron: waits in a process of its own session,
+// so that closing the terminal does not end it. The crontab block is what
+// "nap list" shows, and removing it with "nap cancel" calls the job off.
+bool wait_in_background(std::time_t sleep_time,
+                        const WakeConfig& wake,
+                        const std::string& tag,
+                        std::string& error_out) {
+    // Ignored before forking, so a hangup cannot arrive ahead of setsid().
+    const auto previous_hup = std::signal(SIGHUP, SIG_IGN);
+    const pid_t pid = ::fork();
+    if (pid != 0) {
+        std::signal(SIGHUP, previous_hup);
+        if (pid < 0) {
+            error_out = "failed to start the background timer.";
+            return false;
+        }
+        return true;
+    }
+
+    ::setsid();
+    const int null_fd = ::open("/dev/null", O_RDWR);
+    if (null_fd >= 0) {
+        ::dup2(null_fd, STDIN_FILENO);
+        ::dup2(null_fd, STDOUT_FILENO);
+        ::dup2(null_fd, STDERR_FILENO);
+        if (null_fd > STDERR_FILENO) {
+            ::close(null_fd);
+        }
+    }
+
+    const std::time_t lead = Notifier::nowall() ? 0 : kNotifyLeadSeconds;
+    std::this_thread::sleep_until(std::chrono::system_clock::from_time_t(sleep_time - lead));
+
+    std::string error;
+    const auto entries = Scheduler::list_entries(error);
+    const bool still_scheduled =
+        std::any_of(entries.begin(), entries.end(),
+                    [&tag](const Scheduler::Entry& entry) { return entry.tag == tag; });
+    const bool ok = !still_scheduled || Scheduler::prompt_and_suspend(wake, tag, error);
+    ::_exit(ok ? 0 : 1);
+}
+
 bool install_recurring(std::time_t first_sleep_time,
                        const WakeConfig& wake,
                        const std::string& cron_expr,
                        const std::string& guard,
-                       const std::string& tag,
+                       std::string& tag,
                        bool remove_after_run,
                        std::string& error_out) {
-    if (!resolve_conflicts(first_sleep_time, wake, error_out)) {
+    const std::string probe_line =
+        cron_expr + " " + (guard.empty() ? "" : guard + " && ") + "true";
+    std::vector<std::time_t> new_sleeps = collect_triggers(probe_line, std::time(nullptr));
+    if (new_sleeps.empty()) {
+        new_sleeps.push_back(first_sleep_time);
+    }
+    if (!resolve_conflicts(tag, new_sleeps, wake, remove_after_run, error_out)) {
         return false;
     }
 
@@ -679,33 +926,165 @@ bool install_recurring(std::time_t first_sleep_time,
     if (!error_out.empty()) {
         return false;
     }
-    const std::string block_tag = unique_tag(tag, entries);
+    tag = unique_tag(tag, entries);
 
-    // Dated jobs keep the seconds of the requested time.
     std::tm first_sleep{};
     Utils::to_tm(first_sleep_time, first_sleep);
-    const int delay_seconds = guard.empty() ? 0 : first_sleep.tm_sec;
 
-    const std::string prefix = guard.empty() ? "" : guard + " && ";
+    std::string effective_cron = cron_expr;
+    std::string effective_guard = guard;
+    int delay_seconds = cron_lead_seconds(Notifier::nowall()) + first_sleep.tm_sec;
+
+    std::istringstream iss(cron_expr);
+    std::string min_s, hour_s, dom_s, mon_s, dow_s;
+    if (iss >> min_s >> hour_s >> dom_s >> mon_s >> dow_s &&
+        Utils::is_all_digits(min_s) && Utils::is_all_digits(hour_s)) {
+        std::tm shifted_tm = first_sleep;
+        shifted_tm.tm_hour = std::stoi(hour_s);
+        shifted_tm.tm_min = std::stoi(min_s);
+        shifted_tm.tm_sec = 0;
+        std::time_t shifted_epoch = 0;
+        if (Utils::to_epoch(shifted_tm, shifted_epoch)) {
+            std::tm prev_tm{};
+            if (Utils::to_tm(shifted_epoch - 60, prev_tm)) {
+                // Moving back past midnight moves the date fields and the guard too.
+                const bool previous_day = shifted_tm.tm_hour == 0 && shifted_tm.tm_min == 0;
+                if (previous_day) {
+                    if (dom_s != "*") {
+                        dom_s = std::to_string(prev_tm.tm_mday);
+                        mon_s = std::to_string(prev_tm.tm_mon + 1);
+                    }
+                    dow_s = shift_weekdays(dow_s, -1);
+
+                    const DateGuard dates = parse_date_guard(guard);
+                    if (dates.has_range()) {
+                        effective_guard = Utils::range_guard(shift_ymd(dates.min_ymd, -1),
+                                                             shift_ymd(dates.max_ymd, -1));
+                    } else if (dates.exact_year != -1) {
+                        effective_guard = Utils::year_guard(prev_tm.tm_year + 1900);
+                    }
+                }
+                effective_cron = std::to_string(prev_tm.tm_min) + ' ' +
+                                 std::to_string(prev_tm.tm_hour) + ' ' +
+                                 dom_s + ' ' + mon_s + ' ' + dow_s;
+            }
+        }
+    }
+
+    const std::string prefix = effective_guard.empty() ? "" : effective_guard + " && ";
     const std::string command =
-        build_payload_command(wake, remove_after_run ? block_tag : "", delay_seconds);
-    return Scheduler::install_block(block_tag, cron_expr + " " + prefix + command, error_out);
+        build_payload_command(wake, remove_after_run ? tag : "", delay_seconds);
+    return Scheduler::install_block(tag, effective_cron + " " + prefix + command, error_out);
 }
 
 } // namespace
+
+bool Scheduler::check_immediate_conflicts(std::time_t now,
+                                          const WakeConfig& wake,
+                                          std::string& error_out) {
+    return resolve_conflicts("", {now}, wake, true, error_out);
+}
+
+bool Scheduler::prompt_and_suspend(const WakeConfig& wake,
+                                   const std::string& remove_tag,
+                                   std::string& error_out) {
+    error_out.clear();
+
+    std::string summary = "System will suspend in " + std::to_string(kNotifyLeadSeconds) + "s";
+    if (wake.enabled && !wake.wake_spec.empty()) {
+        summary += "\nWake alarm: " + wake.wake_spec;
+    }
+
+    std::string notify_err;
+    const NotifyDecision decision =
+        Notifier::prompt_before_suspend(summary, kNotifyLeadSeconds, notify_err);
+    if (!notify_err.empty()) {
+        Console::warning("Warning: " + notify_err);
+    }
+
+    if (decision == NotifyDecision::Skip) {
+        std::string clear_err;
+        (void)clear_wake_alarm(clear_err);
+        if (!remove_tag.empty()) {
+            (void)remove_block(remove_tag, clear_err);
+        }
+        return true;
+    }
+
+    if (decision == NotifyDecision::Delay5m) {
+        std::string clear_err;
+        (void)clear_wake_alarm(clear_err);
+        const std::time_t delayed_sleep = std::time(nullptr) + 300;
+        WakeConfig delayed_wake = wake;
+        if (wake.enabled && !wake.wake_spec.empty()) {
+            if (!Utils::resolve_next_wake_time(wake.wake_spec, delayed_sleep,
+                                               delayed_wake.wake_time)) {
+                error_out = "invalid wake time (must be at least 60s after suspend): " +
+                            wake.wake_spec;
+                return false;
+            }
+        }
+        const std::string delay_tag = "delay-" + std::to_string(delayed_sleep);
+        // Installed without a conflict check: the job being delayed still looks
+        // due within the window, and cron cannot answer the prompt.
+        if (!install_block(delay_tag, build_one_shot_line(delayed_sleep, delayed_wake, delay_tag),
+                           error_out)) {
+            return false;
+        }
+        if (!remove_tag.empty()) {
+            (void)remove_block(remove_tag, clear_err);
+        }
+        return true;
+    }
+
+    // A relative wake counts from the suspend, not from the start of the notification.
+    WakeConfig final_wake = wake;
+    if (wake.enabled && Utils::is_relative_duration(wake.wake_spec)) {
+        (void)Utils::resolve_next_wake_time(wake.wake_spec, std::time(nullptr),
+                                            final_wake.wake_time);
+    }
+
+    if (!suspend_now(final_wake, error_out)) {
+        return false;
+    }
+    if (!remove_tag.empty()) {
+        std::string rm_err;
+        (void)remove_block(remove_tag, rm_err);
+    }
+    return true;
+}
 
 bool Scheduler::schedule_once(std::time_t sleep_time,
                               const WakeConfig& wake,
                               const std::string& tag,
                               std::string& error_out) {
     Console::verbose("Scheduling one-shot suspend at epoch " + std::to_string(sleep_time));
-    if (!resolve_conflicts(sleep_time, wake, error_out)) {
+    if (!resolve_conflicts(tag, {sleep_time}, wake, true, error_out)) {
         return false;
     }
 
-    if (sleep_time <= std::time(nullptr)) {
-        Console::verbose("Target time is now or in the past; executing immediately.");
-        return suspend_now(wake, error_out);
+    const std::time_t now = std::time(nullptr);
+    std::tm cron_tm{};
+    int lead_sleep = cron_lead_seconds(Notifier::nowall());
+    std::time_t shifted_cron_epoch = sleep_time - 60;
+
+    if (shift_cron_minute_back(sleep_time, cron_tm, lead_sleep)) {
+        std::tm shifted_start = cron_tm;
+        shifted_start.tm_sec = 0;
+        std::time_t minute_tick = 0;
+        if (Utils::to_epoch(shifted_start, minute_tick)) {
+            shifted_cron_epoch = minute_tick;
+        }
+    }
+
+    if (sleep_time <= now || shifted_cron_epoch <= now) {
+        Console::verbose(
+            "Shifted cron minute has already started or passed (now=" + std::to_string(now) +
+            ", shifted_cron_epoch=" + std::to_string(shifted_cron_epoch) +
+            ", sleep_time=" + std::to_string(sleep_time) +
+            "); waiting in a background process instead.");
+        return install_block(tag, build_one_shot_line(sleep_time, wake, tag), error_out) &&
+               wait_in_background(sleep_time, wake, tag, error_out);
     }
 
     return Scheduler::install_block(tag, build_one_shot_line(sleep_time, wake, tag), error_out);
@@ -714,13 +1093,13 @@ bool Scheduler::schedule_once(std::time_t sleep_time,
 bool Scheduler::schedule_repeat(std::time_t first_sleep_time,
                                 const WakeConfig& wake,
                                 const std::string& cron_expr,
-                                const std::string& tag,
+                                std::string& tag,
                                 std::string& error_out) {
     Console::verbose("Scheduling repeat entry tag='" + tag + "' cron='" + cron_expr + "'");
     return install_recurring(first_sleep_time, wake, cron_expr, "", tag, false, error_out);
 }
 
-bool Scheduler::schedule_date(const DateSpec& date,
+bool Scheduler::schedule_date(DateSpec& date,
                               const WakeConfig& wake,
                               std::string& error_out) {
     Console::verbose("Scheduling date entry tag='" + date.tag + "' cron='" + date.cron_expr + "'");

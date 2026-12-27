@@ -1,6 +1,7 @@
 #include "commands.hh"
 
 #include "console.hh"
+#include "notifier.hh"
 #include "scheduler.hh"
 #include "utils.hh"
 
@@ -15,6 +16,8 @@
 namespace nap {
 
 namespace {
+
+constexpr int kNotifyLeadSeconds = 15;
 
 struct ScheduleOptions {
     std::string time;
@@ -73,7 +76,6 @@ bool parse_options(const std::vector<std::string>& args,
             *value = args[++i];
         }
 
-        // "--repeat fri, sat, mon" arrives as several arguments; join them.
         while (value == &out.repeat && i + 1 < args.size() && !(*value)->empty() &&
                (*value)->back() == ',' && !args[i + 1].empty() && args[i + 1][0] != '-') {
             **value += args[++i];
@@ -87,7 +89,6 @@ bool parse_options(const std::vector<std::string>& args,
     return true;
 }
 
-// Fills in the wake configuration relative to the moment the system will sleep.
 bool resolve_wake(const std::optional<std::string>& wake_spec,
                   std::time_t sleep_time,
                   WakeConfig& out,
@@ -128,6 +129,7 @@ int suspend_immediately(const ScheduleOptions& options, std::time_t now) {
     WakeConfig wake;
     std::string error;
     if (!resolve_wake(options.wake, now, wake, error) ||
+        !Scheduler::check_immediate_conflicts(now, wake, error) ||
         (wake.enabled && !Scheduler::set_wake_alarm(wake.wake_time, error)) ||
         !Scheduler::suspend(error)) {
         return fail(error);
@@ -181,7 +183,6 @@ int schedule_on_date(const ScheduleOptions& options, std::time_t now) {
     return 0;
 }
 
-// Resolves "+duration" or "HH:MM[:SS]" to the moment the system should sleep.
 bool resolve_sleep_time(const std::string& time,
                         std::time_t now,
                         std::time_t& out,
@@ -241,6 +242,27 @@ int Commands::schedule(const std::vector<std::string>& args) {
     return schedule_one_shot(options, now);
 }
 
+int Commands::notify_suspend(const std::vector<std::string>& args) {
+    std::optional<std::string> wake_spec;
+    std::string remove_tag;
+
+    for (std::size_t i = 1; i < args.size(); ++i) {
+        if (args[i] == "--wake" && i + 1 < args.size()) {
+            wake_spec = args[++i];
+        } else if (args[i] == "--tag" && i + 1 < args.size()) {
+            remove_tag = args[++i];
+        }
+    }
+
+    WakeConfig wake;
+    std::string error;
+    if (wake_spec && !resolve_wake(wake_spec, std::time(nullptr), wake, error)) {
+        return fail(error);
+    }
+
+    return Scheduler::prompt_and_suspend(wake, remove_tag, error) ? 0 : fail(error);
+}
+
 namespace {
 
 constexpr const char* kNothingToCancel = "no scheduled nap jobs to cancel.";
@@ -258,7 +280,6 @@ std::string format_timestamp(std::time_t timestamp) {
     return std::string(buffer, length);
 }
 
-// The job that fires soonest; the first job if none has an upcoming time (next_out = 0).
 const Scheduler::Entry& soonest_entry(const std::vector<Scheduler::Entry>& entries,
                                       std::time_t& next_out) {
     const std::time_t now = std::time(nullptr);
@@ -327,7 +348,6 @@ int cancel_all() {
     return 0;
 }
 
-// target is a 1-based number from "nap list".
 int cancel_one(const std::string& target) {
     std::string error;
     const auto entries = Scheduler::list_entries(error);
@@ -367,7 +387,6 @@ int Commands::remove_finished(const std::vector<std::string>& args) {
     if (args.size() != 2) {
         return fail("--cron-remove requires exactly one tag.");
     }
-    // Cron has no terminal to answer from; a person running this by hand does.
     if (::isatty(STDIN_FILENO) != 0 && !Console::confirm("Remove job " + args[1])) {
         return keep_jobs();
     }
@@ -422,6 +441,9 @@ const std::vector<HelpTopic>& help_topics() {
         {{"-y", "--yes", "yes"},
          "--yes, -y\n"
          "  Answer yes to every confirmation prompt (cancel, removal, replacement).\n"},
+        {{"--nowall", "nowall"},
+         "--nowall\n"
+         "  Suspend without showing the notification first.\n"},
         {{"-v", "--verbose", "verbose"},
          "--verbose, -v\n"
          "  Print step-by-step diagnostic logs during execution.\n"},
@@ -453,6 +475,7 @@ void Commands::help_overview() {
         << "  -w, --wake <waketime>  Schedule RTC wake (HH:MM[:SS] or +duration, min 60s after suspend)\n"
         << "  --repeat <pattern>     Recurring suspend (HH:MM[:SS], e.g. daily, weekdays, mon,fri, fri...sun; no --date)\n"
         << "  --date <date|range>    Specific date/range (HH:MM[:SS], e.g. 2026-12-31, 2026/12/31, 2026-12-24..2026-12-26; no --repeat)\n"
+        << "  --nowall               Suspend without the notification\n"
         << "  -y, --yes              Answer yes to every confirmation prompt\n"
         << "  -v, --verbose          Enable verbose debug logging\n"
         << "  -h, --help             Show this help message (use nap <option> --help for details)\n";

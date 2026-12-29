@@ -1,11 +1,12 @@
 #include "commands.hh"
 
 #include "console.hh"
-#include "notifier.hh"
 #include "scheduler.hh"
 #include "utils.hh"
+#include "wake_guard.hh"
 
 #include <algorithm>
+#include <cstdlib>
 #include <ctime>
 #include <iostream>
 #include <optional>
@@ -17,7 +18,7 @@ namespace nap {
 
 namespace {
 
-constexpr int kNotifyLeadSeconds = 15;
+constexpr long kMaxLateSeconds = 60;
 
 struct ScheduleOptions {
     std::string time;
@@ -105,17 +106,25 @@ bool resolve_wake(const std::optional<std::string>& wake_spec,
     return true;
 }
 
+// A missing watcher must not stop the schedule, so failure is only a warning.
+void start_watcher() {
+    std::string error;
+    if (!WakeGuard::ensure_running(error)) {
+        Console::warning("Warning: the wake alarm watcher is not running: " + error);
+    }
+}
+
 void report_scheduled(const std::string& kind, const std::string& tag) {
     std::string error;
     const auto entries = Scheduler::list_entries(error);
     if (error.empty() && !entries.empty()) {
         for (const auto& entry : entries) {
             if (entry.tag == tag) {
-                Console::success("Scheduled " + kind + ": " + Scheduler::describe(entry));
+                Console::success("Scheduled " + kind + ": " + Scheduler::describe(entry) + ".");
                 return;
             }
         }
-        Console::success("Scheduled " + kind + ": " + Scheduler::describe(entries.back()));
+        Console::success("Scheduled " + kind + ": " + Scheduler::describe(entries.back()) + ".");
         return;
     }
     Console::success("Scheduled " + kind + ".");
@@ -129,10 +138,25 @@ int suspend_immediately(const ScheduleOptions& options, std::time_t now) {
     WakeConfig wake;
     std::string error;
     if (!resolve_wake(options.wake, now, wake, error) ||
-        !Scheduler::check_immediate_conflicts(now, wake, error) ||
-        (wake.enabled && !Scheduler::set_wake_alarm(wake.wake_time, error)) ||
+        !Scheduler::check_immediate_conflicts(now, wake, error)) {
+        return fail(error);
+    }
+    // Before suspending, so that the watcher sees this sleep and resume.
+    if (wake.enabled) {
+        start_watcher();
+    }
+    if ((wake.enabled
+             ? !Scheduler::set_wake_alarm(wake.wake_time, Scheduler::kManualWakeOwner, error)
+             : !Scheduler::ensure_pending_wake_armed(error)) ||
         !Scheduler::suspend(error)) {
         return fail(error);
+    }
+
+    if (!wake.enabled) {
+        std::string rearm_err;
+        if (!Scheduler::ensure_pending_wake_armed(rearm_err)) {
+            Console::warning("Warning: " + rearm_err);
+        }
     }
     return 0;
 }
@@ -153,11 +177,17 @@ int schedule_recurring(const ScheduleOptions& options, std::time_t now) {
     RepeatSpec repeat;
     std::string error;
     if (!resolve_wake(options.wake, first_sleep, wake, error) ||
-        !Utils::parse_repeat(*options.repeat, clock, repeat, error) ||
-        !Scheduler::schedule_repeat(first_sleep, wake, repeat.cron_expr, repeat.tag, error)) {
+        !Utils::parse_repeat(*options.repeat, clock, repeat, error)) {
         return fail(error);
     }
-    report_scheduled("recurring", repeat.tag);
+    std::string tag = repeat.tag;
+    if (!Scheduler::schedule_repeat(first_sleep, wake, repeat.cron_expr, tag, error)) {
+        return fail(error);
+    }
+    report_scheduled("recurring", tag);
+    if (wake.enabled) {
+        start_watcher();
+    }
     return 0;
 }
 
@@ -180,6 +210,9 @@ int schedule_on_date(const ScheduleOptions& options, std::time_t now) {
         return fail(error);
     }
     report_scheduled("date", date.tag);
+    if (wake.enabled) {
+        start_watcher();
+    }
     return 0;
 }
 
@@ -212,15 +245,23 @@ int schedule_one_shot(const ScheduleOptions& options, std::time_t now) {
         return fail(error);
     }
 
-    const std::string tag = "once-" + std::to_string(sleep_time);
+    std::string tag = "once-" + std::to_string(sleep_time);
     if (!Scheduler::schedule_once(sleep_time, wake, tag, error)) {
         return fail(error);
     }
     report_scheduled("one-shot", tag);
+    if (wake.enabled) {
+        start_watcher();
+    }
     return 0;
 }
 
 } // namespace
+
+int Commands::watch() {
+    std::string error;
+    return WakeGuard::watch(error) ? 0 : fail(error);
+}
 
 int Commands::schedule(const std::vector<std::string>& args) {
     ScheduleOptions options;
@@ -230,6 +271,8 @@ int Commands::schedule(const std::vector<std::string>& args) {
     }
 
     const std::time_t now = std::time(nullptr);
+    Scheduler::reconcile_expired_one_shots(now);
+
     if (options.time == "now") {
         return suspend_immediately(options, now);
     }
@@ -245,12 +288,26 @@ int Commands::schedule(const std::vector<std::string>& args) {
 int Commands::notify_suspend(const std::vector<std::string>& args) {
     std::optional<std::string> wake_spec;
     std::string remove_tag;
+    long due = -1; // second of the day this job is meant to run
 
     for (std::size_t i = 1; i < args.size(); ++i) {
         if (args[i] == "--wake" && i + 1 < args.size()) {
             wake_spec = args[++i];
         } else if (args[i] == "--tag" && i + 1 < args.size()) {
             remove_tag = args[++i];
+        } else if (args[i] == "--at" && i + 1 < args.size()) {
+            due = std::atol(args[++i].c_str());
+        }
+    }
+
+    // Cron runs jobs it missed while the machine was suspended. Suspending then
+    // would put it back to sleep right after it woke, so drop late runs.
+    if (due >= 0) {
+        std::tm local{};
+        Utils::to_tm(std::time(nullptr), local);
+        const long now_of_day = local.tm_hour * 3600L + local.tm_min * 60L + local.tm_sec;
+        if ((now_of_day - due + 86400) % 86400 > kMaxLateSeconds) {
+            return 0;
         }
     }
 
@@ -321,7 +378,8 @@ int cancel_soonest() {
     if (!Scheduler::remove_block(target.tag, error)) {
         return fail(error);
     }
-    Console::success("Cancelled next scheduled job.");
+    Scheduler::sync_wake_alarm_to_next_occurrence(std::time(nullptr));
+    Console::success("Canceled next scheduled job.");
     return 0;
 }
 
@@ -344,7 +402,8 @@ int cancel_all() {
             return fail(error);
         }
     }
-    Console::success("Cancelled all scheduled nap jobs.");
+    Scheduler::sync_wake_alarm_to_next_occurrence(std::time(nullptr));
+    Console::success("Canceled all scheduled nap jobs.");
     return 0;
 }
 
@@ -363,7 +422,8 @@ int cancel_one(const std::string& target) {
             if (!Scheduler::remove_block(entries[i].tag, error)) {
                 return fail(error);
             }
-            Console::success("Cancelled job " + target + ".");
+            Scheduler::sync_wake_alarm_to_next_occurrence(std::time(nullptr));
+            Console::success("Canceled job " + target + ".");
             return 0;
         }
     }
@@ -373,6 +433,8 @@ int cancel_one(const std::string& target) {
 } // namespace
 
 int Commands::cancel(const std::vector<std::string>& args) {
+    Scheduler::reconcile_expired_one_shots(std::time(nullptr));
+
     if (args.size() < 2) {
         return cancel_soonest();
     }
@@ -391,21 +453,32 @@ int Commands::remove_finished(const std::vector<std::string>& args) {
         return keep_jobs();
     }
     std::string error;
-    return Scheduler::remove_block(args[1], error) ? 0 : fail(error);
+    if (!Scheduler::remove_block(args[1], error)) {
+        return fail(error);
+    }
+    Scheduler::sync_wake_alarm_to_next_occurrence(std::time(nullptr));
+    return 0;
 }
 
 int Commands::list() {
+    const std::time_t now = std::time(nullptr);
+    Scheduler::reconcile_expired_one_shots(now);
+
     std::string error;
-    const auto entries = Scheduler::list_entries(error);
+    const auto queue = Scheduler::list_queue(now, error);
     if (!error.empty()) {
         return fail(error);
     }
-    if (entries.empty()) {
+    if (queue.empty()) {
         Console::info("No scheduled nap jobs.");
         return 0;
     }
-    for (std::size_t i = 0; i < entries.size(); ++i) {
-        Console::info(std::to_string(i + 1) + ". " + Scheduler::describe(entries[i]));
+    for (const auto& item : queue) {
+        std::string line = std::to_string(item.position) + ". " + Scheduler::describe(item.entry);
+        if (item.next_trigger > 0) {
+            line += " (next: " + format_timestamp(item.next_trigger) + ")";
+        }
+        Console::info(line);
     }
     return 0;
 }
@@ -447,6 +520,10 @@ const std::vector<HelpTopic>& help_topics() {
         {{"-v", "--verbose", "verbose"},
          "--verbose, -v\n"
          "  Print step-by-step diagnostic logs during execution.\n"},
+        {{"--watch", "watch"},
+         "--watch\n"
+         "  Listen to systemd-logind PrepareForSleep over D-Bus and re-arm RTC wake alarms.\n"
+         "  Installed as nap-wake-guard.service when a wake time is set.\n"},
         {{"list", "-l", "--list", "-s", "--status", "status"},
          "nap list | -l | --list | -s | --status\n"
          "  Show scheduled nap suspend jobs.\n"},
@@ -466,7 +543,8 @@ void Commands::help_overview() {
         << "Usage:\n"
         << "  nap <time> [options]\n"
         << "  nap list | -l | --list | -s | --status\n"
-        << "  nap cancel [id|all] | -c [id|all] | --cancel [id|all]\n\n"
+        << "  nap cancel [id|all] | -c [id|all] | --cancel [id|all]\n"
+        << "  nap --watch\n\n"
         << "Time formats:\n"
         << "  now                    Suspend immediately\n"
         << "  +<n>[s|m|h]            Relative duration (leading + required; bare number = seconds)\n"
@@ -476,6 +554,7 @@ void Commands::help_overview() {
         << "  --repeat <pattern>     Recurring suspend (HH:MM[:SS], e.g. daily, weekdays, mon,fri, fri...sun; no --date)\n"
         << "  --date <date|range>    Specific date/range (HH:MM[:SS], e.g. 2026-12-31, 2026/12/31, 2026-12-24..2026-12-26; no --repeat)\n"
         << "  --nowall               Suspend without the notification\n"
+        << "  --watch                Watch D-Bus PrepareForSleep and re-arm pending RTC alarms\n"
         << "  -y, --yes              Answer yes to every confirmation prompt\n"
         << "  -v, --verbose          Enable verbose debug logging\n"
         << "  -h, --help             Show this help message (use nap <option> --help for details)\n";

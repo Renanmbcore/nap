@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdio>
@@ -14,9 +15,10 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <sstream>
+#include <sys/file.h>
 #include <thread>
-#include <chrono>
 #include <unistd.h>
 #include <vector>
 
@@ -33,14 +35,10 @@ constexpr const char* kSystemctlSuspendCommand = "systemctl suspend >/dev/null 2
 
 constexpr int kNotifyLeadSeconds = 15;
 
-// Cron lines start a minute early, then sleep until the notification is due,
-// or until the target time itself with --nowall.
 int cron_lead_seconds(bool nowall) {
     return nowall ? 60 : 60 - kNotifyLeadSeconds;
 }
 
-// True for a cron line written by nap: the quoted binary followed by the
-// notify hook, or by "now" in lines written by older builds.
 bool runs_nap_now(const std::string& line) {
     return line.find("' --notify-suspend") != std::string::npos ||
            line.find("' now") != std::string::npos;
@@ -91,20 +89,59 @@ namespace {
 constexpr const char* kWakeAlarmPath = "/sys/class/rtc/rtc0/wakealarm";
 constexpr const char* kRtcClockPath = "/sys/class/rtc/rtc0/since_epoch";
 constexpr long kOffsetStepSeconds = 15 * 60;
+constexpr const char* kManualWakeOwner = Scheduler::kManualWakeOwner;
 
-bool write_wake_alarm(const std::string& value, std::string& error_out) {
-    Console::verbose("Writing '" + value + "' to " + kWakeAlarmPath);
+class WakeStateLock {
+public:
+    WakeStateLock() {
+        std::error_code ignored;
+        std::filesystem::create_directories("/var/lib/nap", ignored);
+        fd_ = ::open("/var/lib/nap/wake.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd_ >= 0) {
+            while (::flock(fd_, LOCK_EX) != 0 && errno == EINTR) {
+            }
+        }
+    }
+    ~WakeStateLock() {
+        if (fd_ >= 0) {
+            ::flock(fd_, LOCK_UN);
+            ::close(fd_);
+        }
+    }
+    WakeStateLock(const WakeStateLock&) = delete;
+    WakeStateLock& operator=(const WakeStateLock&) = delete;
+
+private:
+    int fd_ = -1;
+};
+
+bool clear_rtc_via_rtcwake(std::string& error_out) {
+    Console::verbose("Clearing RTC wake alarm via " + std::string(kWakeAlarmPath));
     std::ofstream out(kWakeAlarmPath);
     if (!out.is_open()) {
         error_out = std::string("failed to open ") + kWakeAlarmPath + " (check permissions).";
         Console::verbose("Failed to open sysfs wakealarm path.");
         return false;
     }
-    out << value << '\n';
+    out << "0\n";
     out.flush();
     if (!out.good()) {
-        error_out = std::string("failed to write ") + kWakeAlarmPath + ".";
-        Console::verbose("Failed while writing to sysfs wakealarm path.");
+        error_out = std::string("failed to clear ") + kWakeAlarmPath + ".";
+        Console::verbose("Failed while clearing sysfs wakealarm path.");
+        return false;
+    }
+    return true;
+}
+
+bool arm_rtc_via_rtcwake(std::time_t utc_epoch, std::string& error_out) {
+    // rtcwake -m no uses the RTC_WKALM_SET ioctl without suspending.
+    // --local matches the RTC timezone offset (-03:00 on this system).
+    const std::string cmd =
+        "rtcwake -m no --local -t " + std::to_string(static_cast<long long>(utc_epoch)) +
+        " >/dev/null 2>&1";
+    Console::verbose("Arming RTC wake alarm via ioctl: " + cmd);
+    if (!Utils::command_succeeds(cmd)) {
+        error_out = "rtcwake -m no failed (check permissions or rtc0).";
         return false;
     }
     return true;
@@ -122,15 +159,163 @@ bool read_rtc_offset(std::time_t now, long& offset_out, std::string& error_out) 
     return true;
 }
 
+// A fixed path, so manual runs (sudo) and cron runs see the same state.
+std::filesystem::path wake_state_path() {
+    return "/var/lib/nap/wake.state";
+}
+
+// wake.state lists every wake that is still wanted, one "epoch owner" per line. The RTC holds
+// only one alarm, so it gets the earliest; the others wait here for their turn.
+struct PendingWake {
+    std::time_t epoch = 0;
+    std::string owner;
+};
+
+std::vector<PendingWake> read_all_pending_wakes() {
+    std::vector<PendingWake> wakes;
+    std::ifstream in(wake_state_path());
+    std::string line;
+    while (std::getline(in, line)) {
+        std::istringstream fields(line);
+        long long epoch = 0;
+        if (!(fields >> epoch) || epoch <= 0) {
+            continue;
+        }
+        std::string owner;
+        std::getline(fields, owner);
+        wakes.push_back(PendingWake{static_cast<std::time_t>(epoch), Utils::trim(owner)});
+    }
+    std::stable_sort(wakes.begin(), wakes.end(), [](const PendingWake& a, const PendingWake& b) {
+        return a.epoch < b.epoch;
+    });
+    return wakes;
+}
+
+std::vector<PendingWake> filter_future_wakes(const std::vector<PendingWake>& wakes,
+                                             std::time_t now) {
+    std::vector<PendingWake> future;
+    for (const auto& wake : wakes) {
+        if (wake.epoch > now) {
+            future.push_back(wake);
+        }
+    }
+    return future;
+}
+
+void write_pending_wakes(const std::vector<PendingWake>& wakes) {
+    const auto path = wake_state_path();
+    std::error_code ignored;
+    if (wakes.empty()) {
+        std::filesystem::remove(path, ignored);
+        return;
+    }
+    std::filesystem::create_directories(path.parent_path(), ignored);
+    std::ofstream out(path, std::ios::trunc);
+    for (const auto& wake : wakes) {
+        out << wake.epoch;
+        if (!wake.owner.empty()) {
+            out << ' ' << wake.owner;
+        }
+        out << '\n';
+    }
+}
+
+void add_pending_wake(std::vector<PendingWake>& wakes, const PendingWake& added) {
+    const bool known = std::any_of(wakes.begin(), wakes.end(), [&added](const PendingWake& wake) {
+        return wake.epoch == added.epoch && wake.owner == added.owner;
+    });
+    if (!known) {
+        wakes.push_back(added);
+    }
+}
+
+// The alarm the RTC holds now, in RTC time, or 0 if it is off.
+long long hardware_wake_alarm() {
+    std::ifstream in(kWakeAlarmPath);
+    long long value = 0;
+    return (in >> value) ? value : 0;
+}
+
+// Puts the earliest pending wake in the RTC via rtcwake ioctl. Caller must hold WakeStateLock.
+bool arm_earliest_wake_locked(std::time_t now, std::string& error_out) {
+    const auto all_wakes = read_all_pending_wakes();
+    const auto future_wakes = filter_future_wakes(all_wakes, now);
+    if (future_wakes.empty()) {
+        write_pending_wakes({});
+        return true;
+    }
+
+    long rtc_offset = 0;
+    if (!read_rtc_offset(now, rtc_offset, error_out)) {
+        return false; // Keep wake.state intact on read failure.
+    }
+
+    const long long wanted_rtc = future_wakes.front().epoch + rtc_offset;
+    const long long current = hardware_wake_alarm();
+    // Leave an earlier alarm that is still to come: another program set it.
+    if (current > now + rtc_offset && current < wanted_rtc) {
+        write_pending_wakes(future_wakes);
+        return true;
+    }
+
+    std::string clear_error;
+    if (current != 0 && !clear_rtc_via_rtcwake(clear_error)) {
+        Console::warning("Warning: could not clear previous RTC alarm: " + clear_error);
+    }
+    Console::verbose("Arming RTC wake alarm (utc_epoch=" +
+                     std::to_string(future_wakes.front().epoch) +
+                     ", owner='" + future_wakes.front().owner + "').");
+    if (!arm_rtc_via_rtcwake(future_wakes.front().epoch, error_out)) {
+        return false; // Do not prune before a successful arm.
+    }
+    write_pending_wakes(future_wakes);
+    return true;
+}
+
+// Forgets the wakes that match, and turns the RTC alarm off if it was one of them.
+// Caller must hold WakeStateLock.
+template <typename Predicate>
+void drop_pending_wakes_locked(std::time_t now, Predicate matches) {
+    auto wakes = filter_future_wakes(read_all_pending_wakes(), now);
+    long rtc_offset = 0;
+    std::string error;
+    const bool have_offset = read_rtc_offset(now, rtc_offset, error);
+    const long long current = hardware_wake_alarm();
+    const bool armed_is_dropped =
+        have_offset && std::any_of(wakes.begin(), wakes.end(), [&](const PendingWake& wake) {
+            return matches(wake) && wake.epoch + rtc_offset == current;
+        });
+    wakes.erase(std::remove_if(wakes.begin(), wakes.end(), matches), wakes.end());
+    write_pending_wakes(wakes);
+    if (armed_is_dropped && !clear_rtc_via_rtcwake(error)) {
+        Console::warning("Warning: could not clear RTC wake alarm: " + error);
+    }
+}
+
 } // namespace
 
 bool Scheduler::clear_wake_alarm(std::string& error_out) {
     error_out.clear();
     Console::verbose("Clearing existing RTC wake alarm.");
-    return write_wake_alarm("0", error_out);
+    WakeStateLock lock;
+    write_pending_wakes({});
+    return clear_rtc_via_rtcwake(error_out);
 }
 
 bool Scheduler::set_wake_alarm(std::time_t wake_time, std::string& error_out) {
+    return set_wake_alarm(wake_time, "", false, error_out);
+}
+
+bool Scheduler::set_wake_alarm(std::time_t wake_time,
+                               const std::string& owner_tag,
+                               std::string& error_out) {
+    return set_wake_alarm(wake_time, owner_tag, false, error_out);
+}
+
+bool Scheduler::set_wake_alarm(std::time_t wake_time,
+                               const std::string& owner_tag,
+                               bool allow_replace,
+                               std::string& error_out) {
     error_out.clear();
     if (wake_time <= 0) {
         error_out = "invalid RTC wake timestamp.";
@@ -145,22 +330,20 @@ bool Scheduler::set_wake_alarm(std::time_t wake_time, std::string& error_out) {
         return false;
     }
 
-    long rtc_offset = 0;
-    if (!read_rtc_offset(now, rtc_offset, error_out)) {
-        return false;
+    WakeStateLock lock;
+    auto wakes = filter_future_wakes(read_all_pending_wakes(), now);
+    if (owner_tag == kManualWakeOwner) {
+        // A new manual wake replaces the previous manual one; scheduled wakes stay intact.
+        wakes.erase(std::remove_if(wakes.begin(), wakes.end(),
+                                   [](const PendingWake& wake) {
+                                       return wake.owner == kManualWakeOwner;
+                                   }),
+                    wakes.end());
     }
-    const std::time_t rtc_epoch = wake_time + rtc_offset;
-
-    std::string clear_error;
-    if (!clear_wake_alarm(clear_error)) {
-        Console::warning("Warning: could not clear previous RTC alarm: " + clear_error);
-    }
-
-    const std::string value = std::to_string(rtc_epoch);
-    Console::verbose("Setting RTC wake alarm to epoch " + value +
-                     " (utc_epoch=" + std::to_string(wake_time) +
-                     ", rtc_offset=" + std::to_string(rtc_offset) + ")");
-    return write_wake_alarm(value, error_out);
+    (void)allow_replace;
+    add_pending_wake(wakes, PendingWake{wake_time, owner_tag});
+    write_pending_wakes(wakes);
+    return arm_earliest_wake_locked(now, error_out);
 }
 
 namespace {
@@ -298,7 +481,16 @@ bool Scheduler::remove_block(const std::string& tag, std::string& error_out) {
     if (!read(content, error_out)) {
         return false;
     }
-    return write(content, without_block(content, tag), error_out);
+    if (!write(content, without_block(content, tag), error_out)) {
+        return false;
+    }
+
+    // Forget only the wakes owned by this exact tag.
+    WakeStateLock lock;
+    drop_pending_wakes_locked(std::time(nullptr), [&tag](const PendingWake& wake) {
+        return wake.owner == tag;
+    });
+    return true;
 }
 
 namespace {
@@ -437,7 +629,6 @@ std::string format_ymd(int ymd) {
     return text.substr(0, 4) + "/" + text.substr(4, 2) + "/" + text.substr(6, 2);
 }
 
-// Cron lines are written a minute early, so a job for 00:00 is filed under the previous day.
 bool starts_previous_day(const CronFields& fields, const std::string& line) {
     return runs_nap_now(line) && fields.hour == "23" && fields.minute == "59";
 }
@@ -519,7 +710,132 @@ bool single_run_time(const CronFields& fields,
     return Utils::to_epoch(when, out);
 }
 
+bool is_recurring_entry(const Scheduler::Entry& entry) {
+    return parse_date_guard(entry.line).exact_year == -1;
+}
+
+bool one_shot_finished(const Scheduler::Entry& entry, std::time_t now) {
+    if (is_recurring_entry(entry)) {
+        return false;
+    }
+
+    const DateGuard guard = parse_date_guard(entry.line);
+    if (guard.has_range() && guard.min_ymd != guard.max_ymd) {
+        return false;
+    }
+
+    CronFields fields;
+    if (!parse_fields(entry.line, fields)) {
+        return false;
+    }
+
+    std::time_t sleep_time = 0;
+    if (!single_run_time(fields, guard, sleep_offset_seconds(entry.line), sleep_time)) {
+        return false;
+    }
+    if (runs_nap_now(entry.line)) {
+        sleep_time += 60;
+    }
+
+    std::time_t finish_time = sleep_time;
+    const std::string wake = Scheduler::wake_spec(entry.line);
+    std::time_t wake_time = 0;
+    if (!wake.empty() && Utils::resolve_next_wake_time(wake, sleep_time, wake_time)) {
+        finish_time = wake_time;
+    }
+    return now >= finish_time;
+}
+
+struct NextWake {
+    std::time_t wake_time = 0;
+    std::string owner_tag;
+};
+
+std::optional<NextWake> next_scheduled_wake(std::time_t now) {
+    std::string error;
+    const auto entries = Scheduler::list_entries(error);
+    if (!error.empty()) {
+        return std::nullopt;
+    }
+
+    std::optional<NextWake> earliest;
+    for (const auto& entry : entries) {
+        const std::string wake = Scheduler::wake_spec(entry.line);
+        if (wake.empty()) {
+            continue;
+        }
+        std::time_t next_sleep = 0;
+        if (!Scheduler::next_trigger_time(entry.line, now, next_sleep)) {
+            continue;
+        }
+        std::time_t wake_time = 0;
+        if (!Utils::resolve_next_wake_time(wake, next_sleep, wake_time) || wake_time <= now) {
+            continue;
+        }
+        if (!earliest || wake_time < earliest->wake_time) {
+            earliest = NextWake{wake_time, entry.tag};
+        }
+    }
+    return earliest;
+}
+
 } // namespace
+
+void Scheduler::sync_wake_alarm_to_next_occurrence(std::time_t now) {
+    const auto next_wake = next_scheduled_wake(now);
+    WakeStateLock lock;
+    if (next_wake) {
+        auto wakes = filter_future_wakes(read_all_pending_wakes(), now);
+        add_pending_wake(wakes, PendingWake{next_wake->wake_time, next_wake->owner_tag});
+        write_pending_wakes(wakes);
+    }
+
+    std::string error;
+    if (!arm_earliest_wake_locked(now, error)) {
+        Console::warning("Warning: could not arm the RTC wake alarm: " + error);
+    }
+}
+
+bool Scheduler::ensure_pending_wake_armed(std::string& error_out) {
+    error_out.clear();
+    WakeStateLock lock;
+    return arm_earliest_wake_locked(std::time(nullptr), error_out);
+}
+
+void Scheduler::reconcile_expired_one_shots(std::time_t now) {
+    std::string error;
+    const auto entries = list_entries(error);
+    if (!error.empty()) {
+        return;
+    }
+
+    for (const auto& entry : entries) {
+        if (!one_shot_finished(entry, now)) {
+            continue;
+        }
+        std::string rm_err;
+        Console::verbose("Cleaning finished one-shot/date job: " + entry.tag);
+        (void)remove_block(entry.tag, rm_err);
+    }
+
+    sync_wake_alarm_to_next_occurrence(now);
+}
+
+std::vector<Scheduler::QueueItem> Scheduler::list_queue(std::time_t now, std::string& error_out) {
+    const auto entries = list_entries(error_out);
+    if (!error_out.empty()) {
+        return {};
+    }
+
+    std::vector<QueueItem> queue;
+    queue.reserve(entries.size());
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        std::time_t next = 0;
+        (void)next_trigger_time(entries[i].line, now, next);
+        queue.push_back(QueueItem{i + 1, next, entries[i]});
+    }
+    return queue;
+}
 
 std::string Scheduler::wake_spec(const std::string& line) {
     const std::string flag = "--wake";
@@ -555,7 +871,6 @@ bool Scheduler::next_trigger_time(const std::string& line,
     const int notify_shift = runs_nap_now(line) ? 60 : 0;
     const DateGuard guard = parse_date_guard(line);
 
-    // A trigger can be up to two minutes after its cron minute.
     std::time_t cursor = (now / 60) * 60 - 60;
     const std::time_t limit = cursor + kSearchLimitSeconds;
     while (cursor < limit) {
@@ -605,7 +920,7 @@ std::string Scheduler::describe(const Scheduler::Entry& entry) {
         sleep_time += 60;
     }
 
-    std::string text = "the system will sleep at " + describe_time(fields, entry.line);
+    std::string text = "The system will sleep at " + describe_time(fields, entry.line);
     if (runs_once) {
         text += " (" + format_date(sleep_time) + ")";
     }
@@ -618,7 +933,6 @@ std::string Scheduler::describe(const Scheduler::Entry& entry) {
             text += " (" + format_date(wake_time) + ")";
         }
     }
-    // Show the days the system sleeps on, not the days cron starts the job.
     if (starts_previous_day(fields, entry.line)) {
         fields.weekday = shift_weekdays(fields.weekday, 1);
         if (guard.has_range()) {
@@ -647,7 +961,9 @@ std::string binary_path() {
 
 std::string build_payload_command(const WakeConfig& wake,
                                   const std::string& remove_tag,
-                                  int delay_seconds) {
+                                  int delay_seconds,
+                                  int cron_hour,
+                                  int cron_minute) {
     const std::string binary = Utils::shell_quote(binary_path());
     std::ostringstream command;
 
@@ -655,6 +971,7 @@ std::string build_payload_command(const WakeConfig& wake,
         command << "sleep " << delay_seconds << " && ";
     }
     command << binary << " --notify-suspend";
+    command << " --at " << (cron_hour * 3600 + cron_minute * 60 + delay_seconds) % 86400;
     if (Notifier::nowall()) {
         command << " --nowall";
     }
@@ -681,7 +998,7 @@ std::string build_one_shot_line(std::time_t sleep_time,
     line << cron_tm.tm_min << ' ' << cron_tm.tm_hour << ' ' << cron_tm.tm_mday << ' '
          << (cron_tm.tm_mon + 1) << " * "
          << "[ \"$(date +\\%Y)\" = \"" << (cron_tm.tm_year + 1900) << "\" ] && "
-         << build_payload_command(wake, tag, lead_sleep);
+         << build_payload_command(wake, tag, lead_sleep, cron_tm.tm_hour, cron_tm.tm_min);
     return line.str();
 }
 
@@ -705,24 +1022,18 @@ std::vector<std::time_t> collect_triggers(const std::string& line,
     return triggers;
 }
 
+// Primary conflict is sleep_time vs sleep_time; wake is only checked against another job's sleep.
 const char* pair_conflict_kind(std::time_t new_sleep,
                                std::time_t new_wake,
                                std::time_t existing_sleep,
                                std::time_t existing_wake,
                                long window_seconds) {
     const bool sleep_sleep = within_window(existing_sleep, new_sleep, window_seconds);
-    const bool wake_wake = within_window(existing_wake, new_wake, window_seconds);
     const bool new_sleep_vs_old_wake = within_window(new_sleep, existing_wake, window_seconds);
     const bool new_wake_vs_old_sleep = within_window(new_wake, existing_sleep, window_seconds);
 
-    if (sleep_sleep && wake_wake) {
-        return "sleep & wake";
-    }
     if (sleep_sleep) {
         return "sleep";
-    }
-    if (wake_wake) {
-        return "wake";
     }
     if (new_sleep_vs_old_wake) {
         return "sleep vs existing wake";
@@ -769,14 +1080,16 @@ const char* entry_conflict_kind(const Scheduler::Entry& entry,
     return nullptr;
 }
 
-bool is_recurring_entry(const Scheduler::Entry& entry) {
-    return parse_date_guard(entry.line).exact_year == -1;
-}
+enum class ConflictPolicy {
+    WarnOnly,
+    ReplaceOrPrompt,
+};
 
 bool resolve_conflicts(const std::string& candidate_tag,
                        const std::vector<std::time_t>& new_sleeps,
                        const WakeConfig& wake,
                        bool new_is_one_shot,
+                       ConflictPolicy policy,
                        std::string& error_out) {
     const std::time_t now = std::time(nullptr);
     const auto entries = Scheduler::list_entries(error_out);
@@ -811,6 +1124,10 @@ bool resolve_conflicts(const std::string& candidate_tag,
                      std::to_string(kCrossEntryWindowSeconds) + "s / same-entry " +
                      std::to_string(kSameEntryWindowSeconds) + "s):" + details);
 
+    if (policy == ConflictPolicy::WarnOnly) {
+        return true;
+    }
+
     if (hits_recurring) {
         Console::warning("Note: replacing would delete the entire recurring job(s) listed above.");
         if (!Console::confirm("Proceed anyway and keep recurring job(s) intact")) {
@@ -833,44 +1150,43 @@ bool resolve_conflicts(const std::string& candidate_tag,
     return true;
 }
 
-std::string unique_tag(const std::string& base_tag,
-                       const std::vector<Scheduler::Entry>& entries) {
-    auto exists = [&entries](const std::string& candidate) {
-        return std::any_of(entries.begin(), entries.end(),
-                           [&candidate](const Scheduler::Entry& entry) {
-                               return entry.tag == candidate;
-                           });
-    };
+int next_queue_seq(const std::vector<Scheduler::Entry>& entries) {
+    int max_seq = 0;
+    for (const auto& entry : entries) {
+        if (entry.tag.size() >= 6 && entry.tag[0] == 'q') {
+            const std::size_t dash = entry.tag.find('-', 1);
+            if (dash != std::string::npos && Utils::is_all_digits(entry.tag.substr(1, dash - 1))) {
+                max_seq = std::max(max_seq, std::stoi(entry.tag.substr(1, dash - 1)));
+            }
+        }
+    }
+    return max_seq + 1;
+}
 
-    if (!exists(base_tag)) {
-        return base_tag;
+std::string make_queue_tag(const std::string& base_tag,
+                           const std::vector<Scheduler::Entry>& entries) {
+    char prefix[16];
+    std::snprintf(prefix, sizeof(prefix), "q%04d-", next_queue_seq(entries));
+    std::string candidate = std::string(prefix) + base_tag;
+    auto exists = [&entries](const std::string& name) {
+        return std::any_of(entries.begin(), entries.end(),
+                           [&name](const Scheduler::Entry& e) { return e.tag == name; });
+    };
+    if (!exists(candidate)) {
+        return candidate;
     }
     for (int i = 2;; ++i) {
-        const std::string candidate = base_tag + "-" + std::to_string(i);
-        if (!exists(candidate)) {
-            return candidate;
+        const std::string alt = candidate + "-" + std::to_string(i);
+        if (!exists(alt)) {
+            return alt;
         }
     }
 }
 
-bool suspend_now(const WakeConfig& wake, std::string& error_out) {
-    error_out.clear();
-    Console::verbose("Executing immediate suspend (wake_enabled=" +
-                     std::string(wake.enabled ? "true" : "false") + ")...");
-    if (wake.enabled && wake.wake_time > 0 && !Scheduler::set_wake_alarm(wake.wake_time, error_out)) {
-        return false;
-    }
-    return Scheduler::suspend(error_out);
-}
-
-// For a sleep time too close for cron: waits in a process of its own session,
-// so that closing the terminal does not end it. The crontab block is what
-// "nap list" shows, and removing it with "nap cancel" calls the job off.
 bool wait_in_background(std::time_t sleep_time,
                         const WakeConfig& wake,
                         const std::string& tag,
                         std::string& error_out) {
-    // Ignored before forking, so a hangup cannot arrive ahead of setsid().
     const auto previous_hup = std::signal(SIGHUP, SIG_IGN);
     const pid_t pid = ::fork();
     if (pid != 0) {
@@ -896,6 +1212,11 @@ bool wait_in_background(std::time_t sleep_time,
     const std::time_t lead = Notifier::nowall() ? 0 : kNotifyLeadSeconds;
     std::this_thread::sleep_until(std::chrono::system_clock::from_time_t(sleep_time - lead));
 
+    // The machine slept through the scheduled time: do not suspend it late.
+    if (std::time(nullptr) > sleep_time + 60) {
+        ::_exit(0);
+    }
+
     std::string error;
     const auto entries = Scheduler::list_entries(error);
     const bool still_scheduled =
@@ -912,13 +1233,16 @@ bool install_recurring(std::time_t first_sleep_time,
                        std::string& tag,
                        bool remove_after_run,
                        std::string& error_out) {
+    Scheduler::reconcile_expired_one_shots(std::time(nullptr));
+
     const std::string probe_line =
         cron_expr + " " + (guard.empty() ? "" : guard + " && ") + "true";
     std::vector<std::time_t> new_sleeps = collect_triggers(probe_line, std::time(nullptr));
     if (new_sleeps.empty()) {
         new_sleeps.push_back(first_sleep_time);
     }
-    if (!resolve_conflicts(tag, new_sleeps, wake, remove_after_run, error_out)) {
+    if (!resolve_conflicts(tag, new_sleeps, wake, remove_after_run,
+                           ConflictPolicy::ReplaceOrPrompt, error_out)) {
         return false;
     }
 
@@ -926,7 +1250,7 @@ bool install_recurring(std::time_t first_sleep_time,
     if (!error_out.empty()) {
         return false;
     }
-    tag = unique_tag(tag, entries);
+    tag = make_queue_tag(tag, entries);
 
     std::tm first_sleep{};
     Utils::to_tm(first_sleep_time, first_sleep);
@@ -947,7 +1271,6 @@ bool install_recurring(std::time_t first_sleep_time,
         if (Utils::to_epoch(shifted_tm, shifted_epoch)) {
             std::tm prev_tm{};
             if (Utils::to_tm(shifted_epoch - 60, prev_tm)) {
-                // Moving back past midnight moves the date fields and the guard too.
                 const bool previous_day = shifted_tm.tm_hour == 0 && shifted_tm.tm_min == 0;
                 if (previous_day) {
                     if (dom_s != "*") {
@@ -972,9 +1295,41 @@ bool install_recurring(std::time_t first_sleep_time,
     }
 
     const std::string prefix = effective_guard.empty() ? "" : effective_guard + " && ";
-    const std::string command =
-        build_payload_command(wake, remove_after_run ? tag : "", delay_seconds);
-    return Scheduler::install_block(tag, effective_cron + " " + prefix + command, error_out);
+    std::istringstream cron_fields(effective_cron);
+    int cron_minute = 0;
+    int cron_hour = 0;
+    cron_fields >> cron_minute >> cron_hour;
+    const std::string command = build_payload_command(
+        wake, remove_after_run ? tag : "", delay_seconds, cron_hour, cron_minute);
+    if (!Scheduler::install_block(tag, effective_cron + " " + prefix + command, error_out)) {
+        return false;
+    }
+    Scheduler::sync_wake_alarm_to_next_occurrence(std::time(nullptr));
+    return true;
+}
+
+// Why a delayed suspend cannot be scheduled, or empty if it can.
+std::string delay_collision(std::time_t delayed_sleep,
+                            const WakeConfig& wake,
+                            const std::string& running_tag,
+                            const std::vector<Scheduler::Entry>& entries) {
+    if (wake.enabled && !Utils::is_relative_duration(wake.wake_spec) &&
+        wake.wake_time - delayed_sleep < Utils::kMinWakeGapSeconds) {
+        return "the delayed suspend would reach the wake time " + wake.wake_spec;
+    }
+
+    // Start a minute ahead, so the occurrence being delayed is not counted.
+    const std::time_t from = std::time(nullptr) + 60;
+    for (const auto& entry : entries) {
+        if (entry.tag == running_tag) {
+            continue;
+        }
+        long window = kCrossEntryWindowSeconds;
+        if (entry_conflict_kind(entry, "", {delayed_sleep}, wake, from, window) != nullptr) {
+            return Scheduler::describe(entry);
+        }
+    }
+    return {};
 }
 
 } // namespace
@@ -982,7 +1337,8 @@ bool install_recurring(std::time_t first_sleep_time,
 bool Scheduler::check_immediate_conflicts(std::time_t now,
                                           const WakeConfig& wake,
                                           std::string& error_out) {
-    return resolve_conflicts("", {now}, wake, true, error_out);
+    reconcile_expired_one_shots(now);
+    return resolve_conflicts("", {now}, wake, true, ConflictPolicy::WarnOnly, error_out);
 }
 
 bool Scheduler::prompt_and_suspend(const WakeConfig& wake,
@@ -995,6 +1351,19 @@ bool Scheduler::prompt_and_suspend(const WakeConfig& wake,
         summary += "\nWake alarm: " + wake.wake_spec;
     }
 
+    // Add this job's wake to the pending ones.
+    std::time_t wake_time = wake.wake_time;
+    if (wake.enabled) {
+        if (Utils::is_relative_duration(wake.wake_spec)) {
+            const int lead = Notifier::nowall() ? 0 : kNotifyLeadSeconds;
+            (void)Utils::resolve_next_wake_time(wake.wake_spec, std::time(nullptr) + lead,
+                                                wake_time);
+        }
+        if (!set_wake_alarm(wake_time, remove_tag, false, error_out)) {
+            return false;
+        }
+    }
+
     std::string notify_err;
     const NotifyDecision decision =
         Notifier::prompt_before_suspend(summary, kNotifyLeadSeconds, notify_err);
@@ -1002,19 +1371,42 @@ bool Scheduler::prompt_and_suspend(const WakeConfig& wake,
         Console::warning("Warning: " + notify_err);
     }
 
+    const auto dropped_run = [&](const PendingWake& pending) {
+        return pending.owner != kManualWakeOwner &&
+               ((wake.enabled && pending.epoch == wake_time) ||
+                (!remove_tag.empty() && pending.owner == remove_tag));
+    };
+
     if (decision == NotifyDecision::Skip) {
-        std::string clear_err;
-        (void)clear_wake_alarm(clear_err);
-        if (!remove_tag.empty()) {
-            (void)remove_block(remove_tag, clear_err);
+        const std::time_t now = std::time(nullptr);
+        {
+            WakeStateLock lock;
+            drop_pending_wakes_locked(now, dropped_run);
         }
+        sync_wake_alarm_to_next_occurrence(now);
         return true;
     }
 
     if (decision == NotifyDecision::Delay5m) {
+        const std::time_t now = std::time(nullptr);
         std::string clear_err;
-        (void)clear_wake_alarm(clear_err);
-        const std::time_t delayed_sleep = std::time(nullptr) + 300;
+        const std::time_t delayed_sleep = now + 300;
+
+        {
+            WakeStateLock lock;
+            drop_pending_wakes_locked(now, dropped_run);
+        }
+
+        const auto entries = list_entries(error_out);
+        if (!error_out.empty()) {
+            return false;
+        }
+        const std::string collision = delay_collision(delayed_sleep, wake, remove_tag, entries);
+        if (!collision.empty()) {
+            Console::warning("Warning: not delayed, it collides: " + collision);
+            sync_wake_alarm_to_next_occurrence(now);
+            return true;
+        }
         WakeConfig delayed_wake = wake;
         if (wake.enabled && !wake.wake_spec.empty()) {
             if (!Utils::resolve_next_wake_time(wake.wake_spec, delayed_sleep,
@@ -1024,9 +1416,8 @@ bool Scheduler::prompt_and_suspend(const WakeConfig& wake,
                 return false;
             }
         }
-        const std::string delay_tag = "delay-" + std::to_string(delayed_sleep);
-        // Installed without a conflict check: the job being delayed still looks
-        // due within the window, and cron cannot answer the prompt.
+        const std::string delay_tag =
+            make_queue_tag("delay-" + std::to_string(delayed_sleep), entries);
         if (!install_block(delay_tag, build_one_shot_line(delayed_sleep, delayed_wake, delay_tag),
                            error_out)) {
             return false;
@@ -1034,20 +1425,17 @@ bool Scheduler::prompt_and_suspend(const WakeConfig& wake,
         if (!remove_tag.empty()) {
             (void)remove_block(remove_tag, clear_err);
         }
+        sync_wake_alarm_to_next_occurrence(now);
         return true;
     }
 
-    // A relative wake counts from the suspend, not from the start of the notification.
-    WakeConfig final_wake = wake;
-    if (wake.enabled && Utils::is_relative_duration(wake.wake_spec)) {
-        (void)Utils::resolve_next_wake_time(wake.wake_spec, std::time(nullptr),
-                                            final_wake.wake_time);
-    }
-
-    if (!suspend_now(final_wake, error_out)) {
+    if (!wake.enabled && !ensure_pending_wake_armed(error_out)) {
         return false;
     }
-    if (!remove_tag.empty()) {
+    if (!suspend(error_out)) {
+        return false;
+    }
+    if (!remove_tag.empty() && !wake.enabled) {
         std::string rm_err;
         (void)remove_block(remove_tag, rm_err);
     }
@@ -1056,12 +1444,21 @@ bool Scheduler::prompt_and_suspend(const WakeConfig& wake,
 
 bool Scheduler::schedule_once(std::time_t sleep_time,
                               const WakeConfig& wake,
-                              const std::string& tag,
+                              std::string& tag,
                               std::string& error_out) {
     Console::verbose("Scheduling one-shot suspend at epoch " + std::to_string(sleep_time));
-    if (!resolve_conflicts(tag, {sleep_time}, wake, true, error_out)) {
+    reconcile_expired_one_shots(std::time(nullptr));
+
+    if (!resolve_conflicts(tag, {sleep_time}, wake, true,
+                           ConflictPolicy::ReplaceOrPrompt, error_out)) {
         return false;
     }
+
+    const auto entries = list_entries(error_out);
+    if (!error_out.empty()) {
+        return false;
+    }
+    tag = make_queue_tag(tag, entries);
 
     const std::time_t now = std::time(nullptr);
     std::tm cron_tm{};
@@ -1083,11 +1480,18 @@ bool Scheduler::schedule_once(std::time_t sleep_time,
             ", shifted_cron_epoch=" + std::to_string(shifted_cron_epoch) +
             ", sleep_time=" + std::to_string(sleep_time) +
             "); waiting in a background process instead.");
-        return install_block(tag, build_one_shot_line(sleep_time, wake, tag), error_out) &&
-               wait_in_background(sleep_time, wake, tag, error_out);
+        if (!install_block(tag, build_one_shot_line(sleep_time, wake, tag), error_out)) {
+            return false;
+        }
+        sync_wake_alarm_to_next_occurrence(now);
+        return wait_in_background(sleep_time, wake, tag, error_out);
     }
 
-    return Scheduler::install_block(tag, build_one_shot_line(sleep_time, wake, tag), error_out);
+    if (!Scheduler::install_block(tag, build_one_shot_line(sleep_time, wake, tag), error_out)) {
+        return false;
+    }
+    sync_wake_alarm_to_next_occurrence(now);
+    return true;
 }
 
 bool Scheduler::schedule_repeat(std::time_t first_sleep_time,

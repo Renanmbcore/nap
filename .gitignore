@@ -44,3 +44,6 @@ gmon.out
 *.swo
 *~
 .DS_Store
+src/update-src.py
+src/.bak_refactor/
+update src.py

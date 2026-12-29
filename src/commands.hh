@@ -15,6 +15,7 @@ public:
     static int notify_suspend(const std::vector<std::string>& args);
     static int cancel(const std::vector<std::string>& args);
     static int schedule(const std::vector<std::string>& args);
+    static int watch();
 
     // Prints help for one topic, or the full help if the topic is unknown.
     static void help(const std::string& topic);

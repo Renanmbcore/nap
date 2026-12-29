@@ -16,13 +16,14 @@ struct ParsedArgs {
     bool help = false;
     bool list = false;
     bool nowall = false;
+    bool watch = false;
     std::string help_topic;
     std::string command; // "list", "cancel", "--cron-remove", "--notify-suspend", or empty
     std::vector<std::string> positionals;
 };
 
 bool takes_value_long(const std::string& name) {
-    return name == "wake" || name == "repeat" || name == "date" || name == "tag";
+    return name == "wake" || name == "repeat" || name == "date" || name == "tag" || name == "at";
 }
 
 bool takes_value_short(char opt) {
@@ -64,6 +65,11 @@ bool parse_posix_args(const std::vector<std::string>& raw,
                 out.yes = true;
             } else if (name == "nowall") {
                 out.nowall = true;
+            } else if (name == "watch") {
+                out.watch = true;
+                if (out.help && out.help_topic.empty()) {
+                    out.help_topic = "--watch";
+                }
             } else if (name == "help") {
                 out.help = true;
                 if (out.help_topic.empty() && !out.positionals.empty()) {
@@ -179,6 +185,10 @@ int main(int argc, char* argv[]) {
     if (parsed.help) {
         nap::Commands::help(parsed.help_topic);
         return 0;
+    }
+
+    if (parsed.watch) {
+        return nap::Commands::watch();
     }
 
     if (parsed.list || parsed.command == "list") {
